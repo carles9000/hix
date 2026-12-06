@@ -16,12 +16,15 @@
 //
 // Use for:
 // The administration area of the application. Only users with
-// the "admin" role are allowed through. Unlike MW_WEB_EDIT,
-// CSRF is not included here by default — admin actions are
-// typically confirmed by other means (or add it if needed).
+// the "admin" role are allowed through.
+//
+// [H5] CSRF is included — admin actions are the most sensitive
+// write path in the app, and nothing legitimate POSTs to /admin
+// without a session. Without CSRF the pipeline was wide-open to
+// drive-by forgeries from a logged-in admin's browser.
 //
 // Pipeline:
-// Maintenance → SecHeaders → BodyLimit → Session
+// Maintenance → SecHeaders → BodyLimit → Session → Csrf
 // → RequireAuth[/login] → RequireRole("admin")[/403]
 //
 // Maintenance      : returns 503 if server is in maintenance mode
@@ -56,6 +59,7 @@ FUNCTION MW_WEB_ADMIN( oCtx )
    o:Add( UMiddleware():New( "HIX_MwSecHeaders",                  "sec-headers"            ) )
    o:Add( UMiddleware():New( "HIX_MwBodyLimit",                   "body-limit"             ) )
    o:Add( UMiddleware():New( "HIX_MwSession",                     "session"                ) )
+   o:Add( UMiddleware():New( "HIX_MwCsrf",                        "csrf"                   ) )
    o:Add( UMiddleware():New( "HIX_MwRequireAuth",                 "require-auth", "/login" ) )
    o:Add( UMiddleware():New( {| oCtx | ( oCtx:cScope := "admin", HIX_MwHasRole( oCtx ) ) }, "require-role", "/403" ) )
 

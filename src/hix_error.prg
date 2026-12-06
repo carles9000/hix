@@ -216,15 +216,22 @@ FUNCTION HIX_ShowError( oErr, oReq )
 
          cDesc := hb_defaultValue( oErr:Description, "Internal Error" )
          nCode := hb_defaultValue( oErr:SubCode, 500 )
-         
+
       ELSE
-      
+
          cDesc := hb_CStr( oErr )
          nCode := 500
 
       ENDIF
 
       IF nCode < 400 .OR. nCode > 599 ; nCode := 500 ; ENDIF
+
+      // [H12] En prod los 5xx no deben filtrar la descripcion interna (puede
+      // contener rutas, SQL, credenciales). 4xx conservan el mensaje porque
+      // suele ser una pista util para el cliente (p.ej. "Route not found").
+      IF nCode >= 500 .AND. ! _HixIsDevEnv()
+         cDesc := HIX_StatusText( nCode )
+      ENDIF
 
       oReq:Respond( { "error" => cDesc, "code" => nCode }, nCode )
       RETURN NIL
@@ -724,6 +731,14 @@ FUNCTION HIX_HttpError( oReq, nStatus, cDetail )
 
    ENDIF
 
+   // [H12] En prod los 5xx ocultan `cDetail`: el detalle es texto libre
+   // que viene del call site (oError:Description, mensajes de hbvm, ...) y
+   // puede filtrar rutas absolutas, nombres de tabla o credenciales.
+   // 4xx se conserva porque alli el detalle es predecible (Route/Method).
+   IF nStatus >= 500 .AND. ! _HixIsDevEnv()
+      cDetail := ""
+   ENDIF
+
    IF HIX_WantsJson( oReq )
 
       IF Empty( cDetail )
@@ -901,3 +916,15 @@ RETURN "ERR_UNKNOWN"
 // Test hook — wraps STATIC _HixErrorSysDesignError for unit tests.
 FUNCTION HIX_ErrorDesignHtmlForTest( oDesign, oOrig )
 RETURN _HixErrorSysDesignError( oDesign, oOrig )
+
+// [F7] Env check centralizado. Default = "prod" fail-closed: un deploy
+// sin `app.env` explicito se comporta como produccion y oculta detalles
+// (descripcion de errores, operation/file, stack). Activar env=dev de
+// forma explicita en hix.json para ver la pagina detallada.
+STATIC FUNCTION _HixIsDevEnv()
+RETURN Lower( UConfig( "app", "env", "prod" ) ) == "dev"
+
+// Test hook publico — permite a hix_test_audit_h12.prg verificar la
+// resolucion de env sin depender de UConfig internals.
+FUNCTION HIX_IsDevEnvForTest()
+RETURN _HixIsDevEnv()

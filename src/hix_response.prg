@@ -32,9 +32,13 @@ FUNCTION HIX_ResponseRaw( oIO, xData, cMime, nStatus, lKeepAlive, hExtra )
    // Gzip compression — only for non-empty compressible responses above the threshold
    oReq := HIX_GetRequest()
 
+   // [F9] gzip_max_bytes (default 1 MB) — evitar cargar y comprimir
+   // en RAM responses enormes; Content-Encoding degrada a plain con
+   // esos tamaños. Streaming deflate incremental queda fuera de scope.
    IF UConfig( "server", "gzip", .F. ) .AND. ;
          nStatus != 204 .AND. nStatus != 304 .AND. ! Empty( cBody ) .AND. ;
          Len( cBody ) >= UConfig( "server", "gzip_min_size", 2048 ) .AND. ;
+         Len( cBody ) <= UConfig( "server", "gzip_max_bytes", 1048576 ) .AND. ;
          HIX_GzipShouldCompress( cMimeFull ) .AND. ;
          oReq != NIL .AND. "gzip" $ Lower( oReq:Header( "accept-encoding", "" ) )
 

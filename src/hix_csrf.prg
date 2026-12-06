@@ -16,12 +16,35 @@
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
 
+// [H5] Strict-bind flag: when .T., HIX_CsrfBound fails closed if no
+// session is active (prevents the "stateless skip" path from acting as
+// an escape hatch for routes that *should* require a session). Default
+// .F. preserves the public-form flow (anonymous CSRF). Setters live in
+// the mw layer (HIX_MwCsrfSetup) but the flag is module-local to avoid
+// circular deps hix_csrf -> mw/hix_mw_csrf.
+STATIC s_lCsrfStrictBind := .F.
+
+FUNCTION HIX_CsrfSetStrictBind( lFlag )
+   LOCAL lPrev := s_lCsrfStrictBind
+
+   IF ValType( lFlag ) == "L"
+      s_lCsrfStrictBind := lFlag
+   ENDIF
+
+RETURN lPrev
+
+FUNCTION HIX_CsrfStrictBind()
+RETURN s_lCsrfStrictBind
+
 // ============================================================
 // _HixCsrfSecret -- returns the HMAC secret from HIX_Keys("csrf").
 // Falls back to a built-in default if csrf is not configured.
 // ============================================================
+// [C2] No fallback — a published default lets anyone mint CSRF tokens
+// for a misconfigured instance. Return "" so HIX_TokenMake/Valid fails
+// loudly instead of signing with a public secret.
 STATIC FUNCTION _HixCsrfSecret()
-RETURN HIX_KeyGet( "csrf", "H!x@CSRF@2026" )
+RETURN HIX_KeyGet( "csrf", "" )
 
 // ============================================================
 // _HixCsrfCtx -- resolve the active THixContext for binding.
@@ -117,7 +140,11 @@ FUNCTION HIX_CsrfBound( cToken )
 
    IF Empty( cSid )
 
-      RETURN .T.
+      // [H5] Strict mode: no session -> fail closed. Default keeps the
+      // historical stateless-skip so anonymous public forms work; opt
+      // in via HIX_MwCsrfSetup( ..., lStrictBind=.T. ) for routes that
+      // must always run under a session.
+      RETURN ! s_lCsrfStrictBind
 
    ENDIF
 

@@ -49,10 +49,12 @@ RETURN oReq
 // (/hix-routes/*) require valid credentials + signed cookie. These helpers
 // seed test admin credentials and craft a matching HMAC-SHA256 signed cookie so
 // _LrApiAdd/_LrApiDelete/_LrApiReload can drive the admin route management API.
-// Format must match _HixAdminSign: hb_HMAC_SHA256( hb_NToS(nTs), cSecret ) [A3.4.4]
+// [A5] Formato "nTs:cJti:cSign" tras añadir lista de revocación a admin.
 STATIC FUNCTION _LrAdminCookie()
-   LOCAL nTs := ( Date() - hb_SToD( "19700101" ) ) * 86400 + Int( Seconds() )
-RETURN hb_NToS( nTs ) + ":" + Lower( hb_HMAC_SHA256( hb_NToS( nTs ), "test-secret" ) )
+   LOCAL nTs  := ( Date() - hb_SToD( "19700101" ) ) * 86400 + Int( Seconds() )
+   LOCAL cJti := "aa" + Replicate( "b", 30 )
+RETURN hb_NToS( nTs ) + ":" + cJti + ":" + ;
+       Lower( hb_HMAC_SHA256( hb_NToS( nTs ) + ":" + cJti, "test-secret" ) )
 
 STATIC FUNCTION _DispatchAdmin( cPath, cMethod )
    LOCAL oReq := TMockRequest():New( cPath, hb_defaultValue( cMethod, "GET" ) )
@@ -75,6 +77,8 @@ STATIC PROCEDURE _LrAdminSetup()
    hCfg[ "admin" ][ "user"     ] := "test"
    hCfg[ "admin" ][ "password" ] := "test"
    hCfg[ "admin" ][ "secret"   ] := "test-secret"
+   // [E1] mock dispatch no envia Origin/Referer; opt-in via config.
+   hCfg[ "admin" ][ "allow_no_origin" ] := .T.
    IF ! hb_HHasKey( hCfg, "session" )
       hCfg[ "session" ] := { => }
    ENDIF

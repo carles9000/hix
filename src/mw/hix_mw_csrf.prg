@@ -60,7 +60,11 @@
 STATIC s_cCsrfHeader   := "x-csrf-token"
 STATIC s_cCsrfField    := "_csrf"
 STATIC s_cCsrfKey      := "_csrf_token"
-STATIC s_nLapsus       := 0    // token TTL in seconds; 0 = no expiry
+// [H5] Default TTL raised 0 -> 3600 (1h). A token minted months ago
+// with lapsus=0 would validate forever; the audit asked for a sensible
+// default with rotation. Pass nLapsus=0 explicitly via HIX_MwCsrfSetup
+// to keep the old "no expiry" behavior.
+STATIC s_nLapsus       := 3600
 STATIC s_cCsrfRedirect := ""   // HIX_MwCsrfCheck: redirect here on fail ("" = JSON 403)
 
 // ============================================================
@@ -72,19 +76,37 @@ STATIC s_cCsrfRedirect := ""   // HIX_MwCsrfCheck: redirect here on fail ("" = J
 // nLapsus:   token lifetime in seconds; 0 = no expiry.
 // Call before oSrv:Start().
 // ============================================================
-PROCEDURE HIX_MwCsrfSetup( cRedirect, cHeader, cField, cSecret, nLapsus )
+PROCEDURE HIX_MwCsrfSetup( cRedirect, cHeader, cField, cSecret, nLapsus, lStrictBind )
 
-   IF ValType( cRedirect ) == "C"                            ; s_cCsrfRedirect := cRedirect         ; ENDIF
+   IF ValType( cRedirect   ) == "C"                              ; s_cCsrfRedirect := cRedirect        ; ENDIF
 
-   IF ValType( cHeader   ) == "C" .AND. ! Empty( cHeader   ) ; s_cCsrfHeader   := Lower( cHeader ) ; ENDIF
+   IF ValType( cHeader     ) == "C" .AND. ! Empty( cHeader     ) ; s_cCsrfHeader   := Lower( cHeader ) ; ENDIF
 
-   IF ValType( cField    ) == "C" .AND. ! Empty( cField    ) ; s_cCsrfField    := cField           ; ENDIF
+   IF ValType( cField      ) == "C" .AND. ! Empty( cField      ) ; s_cCsrfField    := cField           ; ENDIF
 
-   IF ValType( cSecret   ) == "C" .AND. ! Empty( cSecret   ) ; HIX_KeySet( "csrf", cSecret ) ; ENDIF
+   IF ValType( cSecret     ) == "C" .AND. ! Empty( cSecret     ) ; HIX_KeySet( "csrf", cSecret )       ; ENDIF
 
-   IF ValType( nLapsus   ) == "N"                            ; s_nLapsus       := nLapsus           ; ENDIF
+   IF ValType( nLapsus     ) == "N"                              ; s_nLapsus       := nLapsus          ; ENDIF
+
+   // [H5] Opt-in strict bind — fail closed when no session is active.
+   IF ValType( lStrictBind ) == "L"                              ; HIX_CsrfSetStrictBind( lStrictBind ); ENDIF
 
 RETURN
+
+// ============================================================
+// HIX_MwCsrfConfig — snapshot of the current CSRF middleware
+// config. Secret never surfaces (flag only). Used by tests and
+// hixstyle diagnostics.
+// ============================================================
+FUNCTION HIX_MwCsrfConfig()
+RETURN { ;
+   "header"      => s_cCsrfHeader,                        ;
+   "field"       => s_cCsrfField,                         ;
+   "session_key" => s_cCsrfKey,                           ;
+   "lapsus"      => s_nLapsus,                            ;
+   "redirect"    => s_cCsrfRedirect,                      ;
+   "strict_bind" => HIX_CsrfStrictBind(),                 ;
+   "secret_set"  => ! Empty( HIX_KeyGet( "csrf", "" ) ) }
 
 // ============================================================
 // HIX_MwCsrf — generates/validates CSRF token.

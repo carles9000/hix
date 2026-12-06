@@ -17,6 +17,11 @@ STATIC s_hStore    := NIL
 STATIC s_mtxStore  := NIL
 STATIC s_cName     := "HIXSID"
 STATIC s_nTtl      := 3600
+// [A7] Vida máxima absoluta. Inactividad renueva s_nTtl, pero una entrada
+// nunca puede sobrevivir más allá de s_nMaxLife desde su creación. 86400s
+// = 24h, valor sensato por defecto cuando session.max_lifetime no está
+// configurado o es 0.
+STATIC s_nMaxLife  := 86400
 STATIC s_nGcEvery  := 500
 STATIC s_nGcCount  := 0
 // Modo fichero
@@ -26,15 +31,21 @@ STATIC s_cStorage  := "memory"
 STATIC s_cRoute    := ""       // Route suffix for Apache LB stickysession (e.g. "i1")
 STATIC s_cPath     := "sessions"
 STATIC s_cPrefix   := "sess_"
-STATIC s_lCrypt    := .F.
+// [A12] Cifrado por defecto ON — ver DEFAULT_SESSION_CRYPT.
+STATIC s_lCrypt    := .T.
 STATIC s_cSeed     := ""
 STATIC s_nGcDays   := 3
 STATIC s_lConfigApplied := .F.
+// [A12] GC periódico por reloj — independiente de s_nGcEvery. 0 = deshabilitado.
+STATIC s_nGcIntervalS := 300
+STATIC s_hGcThread    := NIL
+STATIC s_lGcStopFlag  := .F.
 
 // [B1.S2] Pool fijo de mutexes para serializar Read/Modify/Write por SID en
-// modo fichero. El tamaño (64) mantiene la memoria acotada — SIDs distintos
-// pueden compartir bucket, pero la colisión solo serializa (no corrompe).
-#define _HIX_SESSION_MTX_POOL 64
+// modo fichero. [A13] Tamaño 256 — buckets = SIDs distintos pueden compartir
+// bucket, pero la colisión solo serializa (no corrompe). Con 256 vs 64, la
+// probabilidad de colisión cae ~4×, coste ~8 KB adicionales en INIT.
+#define _HIX_SESSION_MTX_POOL 256
 STATIC s_aFileMtx := NIL
 
 // INIT PROCEDURE — inicializa mutexes antes de cualquier worker (B1.S4/S2).
@@ -64,11 +75,15 @@ RETURN s_aFileMtx[ ( nSum % _HIX_SESSION_MTX_POOL ) + 1 ]
 // Llamar una sola vez antes de THixServer:Start().
 // nTtl en segundos; nTtl=0 admite "sin caducidad" (cookie de sesión).
 // ============================================================
-FUNCTION HIX_MwSessionSetup( cName, nTtl, nGcEvery, cStorage, cPath, cPrefix, lCrypt, cSeed, nGcDays )
+FUNCTION HIX_MwSessionSetup( cName, nTtl, nGcEvery, cStorage, cPath, cPrefix, lCrypt, cSeed, nGcDays, nMaxLife, nGcIntervalS )
 
    IF ValType( cName     ) == "C" .AND. ! Empty( cName     ) ; s_cName     := cName     ; ENDIF
 
    IF ValType( nTtl      ) == "N" .AND. nTtl     >= 0        ; s_nTtl      := nTtl      ; ENDIF
+
+   // [A7] max_lifetime en segundos. Si se pasa 0 o no se pasa, mantiene
+   // el default (24h). Nunca se desactiva — una sesión siempre caduca.
+   IF ValType( nMaxLife  ) == "N" .AND. nMaxLife  > 0        ; s_nMaxLife  := nMaxLife  ; ENDIF
 
    IF ValType( nGcEvery  ) == "N" .AND. nGcEvery  > 0        ; s_nGcEvery  := nGcEvery  ; ENDIF
 
@@ -91,17 +106,95 @@ FUNCTION HIX_MwSessionSetup( cName, nTtl, nGcEvery, cStorage, cPath, cPrefix, lC
    // [§3 A1.15/16] Sin fallback hardcodeado — clave conocida == clave rota.
    IF Empty( s_cSeed ) ; s_cSeed := HIX_KeyGet( "session", "" ) ; ENDIF
 
+   // [A4] En arranques fuera de hixstyle (apps que llaman Setup directo sin
+   // haber poblado HIX_Keys) el módulo arrancaría con clave vacía → SID y
+   // firma de fichero firman con "". Generamos una clave fuerte on-the-fly
+   // y la publicamos en HIX_Keys para que otros motores que la lean vean la
+   // misma. NO persiste al reiniciar: en producción debe venir de
+   // HIX_KeySet() o config.json > keys.session.
    IF Empty( s_cSeed )
-      le( "HIX_MwSessionSetup: sin clave de sesión (keys.session vacío y cSeed no pasado)" + ;
-          " — SID HMAC y cifrado usan clave vacía. Configurar keys.session en config." )
+      s_cSeed := _HixSessionAutoKey()
+      HIX_KeySet( "session", s_cSeed )
+      lw( "HIX_MwSessionSetup: keys.session vacío — clave de sesión generada " + ;
+          "en memoria (no persiste). Configurar keys.session para producción." )
    ENDIF
 
    IF ValType( nGcDays   ) == "N" .AND. nGcDays   > 0        ; s_nGcDays   := nGcDays   ; ENDIF
 
+   // [A12] Intervalo del GC periódico en segundos. 0 = deshabilitado,
+   // la limpieza solo ocurre por contador de guardados (s_nGcEvery).
+   IF ValType( nGcIntervalS ) == "N" .AND. nGcIntervalS >= 0 ; s_nGcIntervalS := nGcIntervalS ; ENDIF
+
+   // [A12] Guard-rail: seed vacío con crypt=.T. significaría escribir
+   // con llave trivial. Tras A11 esto nunca debería ocurrir, pero una
+   // regresión silenciosa sería peor que un log explícito.
+   IF s_lCrypt .AND. Empty( s_cSeed )
+      lw( "HIX_MwSessionSetup: seed vacío con crypt=.T. — deshabilitando cifrado defensivamente." )
+      s_lCrypt := .F.
+   ENDIF
+
    s_lConfigApplied := .T.
    _HixSessionInitStore()
 
+   // [A12] Arranca el hilo GC periódico una sola vez por proceso.
+   IF s_cStorage == "file" .AND. s_nGcIntervalS > 0 .AND. s_hGcThread == NIL
+      s_lGcStopFlag := .F.
+      s_hGcThread   := hb_threadStart( @_HixSessionGcThread() )
+   ENDIF
+
 RETURN NIL
+
+// ============================================================
+// [A12] _HixSessionGcThread — bucle periódico que invoca
+// _HixSessionFileGc cada s_nGcIntervalS segundos. Dormimos en
+// tramos de 1s (hb_idleSleep es ininterrumpible; ver memoria
+// project_hb_idlesleep_uninterruptible.md) para que la señal
+// s_lGcStopFlag pueda abortar en ≤1s.
+// ============================================================
+STATIC PROCEDURE _HixSessionGcThread()
+   LOCAL nNext
+   DO WHILE ! s_lGcStopFlag
+      nNext := Seconds() + s_nGcIntervalS
+      DO WHILE ! s_lGcStopFlag .AND. Seconds() < nNext
+         hb_idleSleep( 1 )
+      ENDDO
+      IF s_lGcStopFlag ; EXIT ; ENDIF
+      BEGIN SEQUENCE WITH {| oErr | Break( oErr ) }
+         _HixSessionFileGc()
+      RECOVER
+      END SEQUENCE
+   ENDDO
+RETURN
+
+// ============================================================
+// [A12] HIX_SessionFileGcStop — detiene el hilo GC si está activo.
+// Idempotente: segundo Stop es no-op. Usable por tests y shutdown.
+// ============================================================
+FUNCTION HIX_SessionFileGcStop()
+   LOCAL h
+   IF s_hGcThread != NIL
+      s_lGcStopFlag := .T.
+      h := s_hGcThread
+      s_hGcThread  := NIL
+      hb_threadJoin( h )
+      s_lGcStopFlag := .F.
+   ENDIF
+RETURN NIL
+
+// ============================================================
+// _HixSessionAutoKey — clave aleatoria de 64 hex para el caso A4
+// (arranque sin keys.session configurada). Mezcla reloj + millis +
+// [H13] HIX_EntropyChunk (OS CSPRNG) y pasa por HMAC-SHA256 con
+// etiqueta distinta a la de hix_keys.prg para que no colisione con
+// otros slots auto-generados.
+// ============================================================
+STATIC FUNCTION _HixSessionAutoKey()
+
+   LOCAL cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
+                 hb_NToS( hb_MilliSeconds()                  ) + ":" + ;
+                 HIX_EntropyChunk()
+
+RETURN hb_HMAC_SHA256( cMsg, "hix-session-init" )
 
 // ============================================================
 // _HixSessionExp — expiración de una entrada.
@@ -109,6 +202,30 @@ RETURN NIL
 // ============================================================
 STATIC FUNCTION _HixSessionExp( nNow )
 RETURN iif( s_nTtl > 0, nNow + s_nTtl, nNow + 315360000 )
+
+// ============================================================
+// [A7] _HixSessionIsHardExpired — comprueba la vida máxima absoluta.
+// Una entrada vive, como mucho, s_nMaxLife segundos desde su creación,
+// independientemente de cuántas veces se renueve el idle TTL. Sin esto,
+// una sesión robada y "usada" en segundo plano vive para siempre.
+// Si hEntry no tiene "created" (sesiones pre-A7), lo inyectamos como
+// ahora para evitar expirar en masa en el deploy del fix.
+// ============================================================
+STATIC FUNCTION _HixSessionIsHardExpired( hEntry, nNow )
+   LOCAL nCreated
+   IF ! HB_ISHASH( hEntry )
+      RETURN .F.
+   ENDIF
+   IF ! hb_HHasKey( hEntry, "created" )
+      hEntry[ "created" ] := nNow
+      RETURN .F.
+   ENDIF
+   nCreated := hEntry[ "created" ]
+   IF ValType( nCreated ) != "N" .OR. nCreated <= 0
+      hEntry[ "created" ] := nNow
+      RETURN .F.
+   ENDIF
+RETURN ( nNow - nCreated ) > s_nMaxLife
 
 // ============================================================
 // HIX_MwSessionSetRoute — optional route suffix for Apache stickysession.
@@ -162,12 +279,27 @@ FUNCTION HIX_MwSession( oCtx )
 
          hEntry := _HixSessionFileLoad( cSid, nNow )
 
+         // [A2] Tombstone encontrada — SID revocado por un logout/rotate
+         // previo. Tratar como ausente para mintar un SID fresco; nunca
+         // reutilizar un SID revocado aunque el cliente lo siga enviando.
+         IF hEntry != NIL .AND. hb_HGetDef( hEntry, "revoked", .F. )
+            hEntry := NIL
+            cSid   := ""
+         ENDIF
+
+         // [A7] Vida máxima absoluta — descartar aunque exp (idle) siga vivo.
+         IF hEntry != NIL .AND. _HixSessionIsHardExpired( hEntry, nNow )
+            _HixSessionFileTombstone( cSid, nNow )
+            hEntry := NIL
+            cSid   := ""
+         ENDIF
+
       ENDIF
 
       IF hEntry == NIL
 
          cSid   := _HixSessionNewId()
-         hEntry := { "exp" => _HixSessionExp( nNow ), "data" => { => } }
+         hEntry := { "exp" => _HixSessionExp( nNow ), "created" => nNow, "data" => { => } }
          lNew   := .T.
 
       ENDIF
@@ -184,6 +316,12 @@ FUNCTION HIX_MwSession( oCtx )
             hb_HDel( s_hStore, cSid )
             hEntry := NIL
 
+         // [A7] Vida máxima absoluta — fuera aunque exp siga vivo.
+         ELSEIF _HixSessionIsHardExpired( hEntry, nNow )
+
+            hb_HDel( s_hStore, cSid )
+            hEntry := NIL
+
          ENDIF
 
       ELSE
@@ -194,7 +332,7 @@ FUNCTION HIX_MwSession( oCtx )
       IF hEntry == NIL
 
          cSid   := _HixSessionNewId()
-         hEntry := { "exp" => _HixSessionExp( nNow ), "data" => { => } }
+         hEntry := { "exp" => _HixSessionExp( nNow ), "created" => nNow, "data" => { => } }
          s_hStore[ cSid ] := hEntry
          lNew   := .T.
 
@@ -217,7 +355,7 @@ FUNCTION HIX_MwSession( oCtx )
       // los datos de la app sólo se persisten con un Save() explícito.
       // Sin este anuncio, la respuesta que entrega un token CSRF sale
       // sin cookie y el primer POST válido es rechazado.
-      HIX_SetCookie( oCtx:oReq, s_cName, _HixSidWithRoute( cSid ), s_nTtl )
+      HIX_SetCookie( oCtx:oReq, s_cName, _HixSidWithRoute( cSid ), s_nTtl, "Strict" )
 
       IF s_cStorage == "file"
 
@@ -253,7 +391,7 @@ RETURN hb_HGetDef( hData, cKey, "" )
 // ============================================================
 FUNCTION HIX_SessionSet( oCtx, cKey, uValue )
 
-   LOCAL hData
+   LOCAL hData, hDirty
 
    IF Empty( cKey ) .OR. ! hb_HHasKey( oCtx:hData, "session" )
 
@@ -264,6 +402,16 @@ FUNCTION HIX_SessionSet( oCtx, cKey, uValue )
    hData       := oCtx:hData[ "session" ]
    hData[ cKey ] := uValue
 
+   // [A1] Track dirty keys for merge-on-save. Dos requests del mismo SID
+   // mutando claves distintas (ej. AJAX paralelo) perdían la escritura del
+   // perdedor porque Save reemplazaba el hash entero. Con esto, Save aplica
+   // ÚNICAMENTE las claves que este request tocó, preservando las ajenas.
+   IF ! hb_HHasKey( oCtx:hData, "_session_dirty" )
+      oCtx:hData[ "_session_dirty" ] := { => }
+   ENDIF
+   hDirty := oCtx:hData[ "_session_dirty" ]
+   hDirty[ cKey ] := .T.
+
 RETURN NIL
 
 // ============================================================
@@ -271,7 +419,8 @@ RETURN NIL
 // ============================================================
 FUNCTION HIX_SessionSave( oCtx )
 
-   LOCAL cSid, nNow, lGc, hEntry
+   LOCAL cSid, nNow, lGc, hEntry, hDirty, hLocal, hStoreData, oMtx, xKey
+   LOCAL hCurrent, hMerged
 
    IF ! hb_HHasKey( oCtx:hData, "_sid" )
 
@@ -279,14 +428,62 @@ FUNCTION HIX_SessionSave( oCtx )
 
    ENDIF
 
-   cSid := oCtx:hData[ "_sid" ]
-   nNow := _HixNow()
-   lGc  := .F.
+   cSid   := oCtx:hData[ "_sid" ]
+   nNow   := _HixNow()
+   lGc    := .F.
+   hLocal := oCtx:hData[ "session" ]
+   hDirty := hb_HGetDef( oCtx:hData, "_session_dirty", { => } )
 
    IF s_cStorage == "file"
 
-      hEntry := { "exp" => _HixSessionExp( nNow ), "data" => oCtx:hData[ "session" ] }
+      // [A1] Mantener el bucket-mutex entre Load y Write para que
+      // writer concurrente del mismo SID no pisen sus claves ajenas.
+      // Los helpers Load/Write vuelven a adquirir el mutex (recursivo
+      // en Harbour) — lock_count++ sin bloquear.
+      oMtx := _HixSessionFileBucketMtx( cSid )
+      hb_mutexLock( oMtx )
+
+      hCurrent := _HixSessionFileLoad( cSid, nNow )
+
+      // [A2] Tombstone en disco → otro request destruyó/rotó la sesión.
+      // Rechazar el Save para que la copia vieja del hash no reviva al
+      // usuario tras logout. Limpiar el estado local y expirar la cookie
+      // del navegador en esta misma respuesta.
+      IF hCurrent != NIL .AND. hb_HGetDef( hCurrent, "revoked", .F. )
+         hb_mutexUnlock( oMtx )
+         oCtx:hData[ "_sid" ]            := ""
+         oCtx:hData[ "session" ]         := { => }
+         oCtx:hData[ "_session_dirty" ]  := { => }
+         HIX_SetCookie( oCtx:oReq, s_cName, "", - 1 )
+         RETURN NIL
+      ENDIF
+
+      IF hCurrent == NIL .OR. ValType( hCurrent ) != "H" .OR. ;
+         ! hb_HHasKey( hCurrent, "data" )
+         hMerged := hb_HClone( hLocal )
+      ELSE
+         hMerged := hCurrent[ "data" ]
+         FOR EACH xKey IN hb_HKeys( hDirty )
+            IF hb_HHasKey( hLocal, xKey )
+               hMerged[ xKey ] := hLocal[ xKey ]
+            ENDIF
+         NEXT
+      ENDIF
+
+      // [A7] Preservar "created" original — si no estaba, usamos el nNow
+      // como aproximación conservadora (equivale a renovar la ventana).
+      hEntry := { ;
+         "exp"     => _HixSessionExp( nNow ), ;
+         "created" => iif( HB_ISHASH( hCurrent ) .AND. hb_HHasKey( hCurrent, "created" ), ;
+                           hCurrent[ "created" ], nNow ), ;
+         "data"    => hMerged }
       _HixSessionFileWrite( cSid, hEntry )
+
+      hb_mutexUnlock( oMtx )
+
+      // Refrescar el clon local con lo persistido (claves de otros
+      // writers quedan visibles para el resto del request).
+      oCtx:hData[ "session" ] := hb_HClone( hMerged )
 
       hb_mutexLock( s_mtxStore )
       s_nGcCount++
@@ -311,9 +508,21 @@ FUNCTION HIX_SessionSave( oCtx )
 
       IF hb_HHasKey( s_hStore, cSid )
 
-         s_hStore[ cSid ][ "exp" ]  := _HixSessionExp( nNow )
-         // [B1.S1] persistir mutaciones del clon de vuelta al store
-         s_hStore[ cSid ][ "data" ] := hb_HClone( oCtx:hData[ "session" ] )
+         s_hStore[ cSid ][ "exp" ] := _HixSessionExp( nNow )
+         // [A1] Merge-only-dirty: aplicar únicamente las claves que ESTE
+         // request mutó, dejando intactas las que otro request paralelo
+         // pueda haber escrito en el mismo SID. Sin esto, Save reemplazaba
+         // el hash entero y el request perdedor sobrescribía los cambios
+         // del ganador.
+         hStoreData := s_hStore[ cSid ][ "data" ]
+         FOR EACH xKey IN hb_HKeys( hDirty )
+            IF hb_HHasKey( hLocal, xKey )
+               hStoreData[ xKey ] := hLocal[ xKey ]
+            ENDIF
+         NEXT
+         // Refrescar el clon local para que lecturas post-Save vean las
+         // claves de otros writers del mismo SID.
+         oCtx:hData[ "session" ] := hb_HClone( hStoreData )
 
       ENDIF
 
@@ -336,7 +545,10 @@ FUNCTION HIX_SessionSave( oCtx )
 
    ENDIF
 
-   HIX_SetCookie( oCtx:oReq, s_cName, _HixSidWithRoute( cSid ), s_nTtl )
+   // [A1] Dirty consumido — próximas lecturas sin Set no re-aplican nada.
+   oCtx:hData[ "_session_dirty" ] := { => }
+
+   HIX_SetCookie( oCtx:oReq, s_cName, _HixSidWithRoute( cSid ), s_nTtl, "Strict" )
 
 RETURN NIL
 
@@ -357,7 +569,9 @@ FUNCTION HIX_SessionDestroy( oCtx )
 
    IF s_cStorage == "file"
 
-      _HixSessionFileDelete( cSid )
+      // [A2] Tombstone en vez de borrar: una request paralela con copia
+      // vieja del hash no debe recrear el fichero tras el logout.
+      _HixSessionFileTombstone( cSid, _HixNow() )
    ELSE
       hb_mutexLock( s_mtxStore )
 
@@ -373,6 +587,8 @@ FUNCTION HIX_SessionDestroy( oCtx )
 
    oCtx:hData[ "_sid"    ] := ""
    oCtx:hData[ "session" ] := { => }
+   // [A1] Dirty consumido — Destroy limpia el slot entero.
+   oCtx:hData[ "_session_dirty" ] := { => }
 
    HIX_SetCookie( oCtx:oReq, s_cName, "", - 1 )
 
@@ -386,7 +602,7 @@ RETURN NIL
 // ============================================================
 FUNCTION HIX_SessionRotate( oCtx )
 
-   LOCAL cOldSid, cNewSid, nNow, hEntry
+   LOCAL cOldSid, cNewSid, nNow, hEntry, nCreated, hOld
 
    IF ! hb_HHasKey( oCtx:hData, "_sid" ) .OR. Empty( oCtx:hData[ "_sid" ] )
 
@@ -398,17 +614,39 @@ FUNCTION HIX_SessionRotate( oCtx )
    cNewSid := _HixSessionNewId()
    nNow    := _HixNow()
 
+   // [A7] Preservar la marca "created" del SID antiguo. Rotar NO debe
+   // extender la vida máxima absoluta: un atacante que rote el SID a
+   // intervalos no debe poder perpetuar la sesión.
+   nCreated := nNow
+   IF s_cStorage == "file"
+      hOld := _HixSessionFileLoad( cOldSid, nNow )
+      IF HB_ISHASH( hOld ) .AND. hb_HHasKey( hOld, "created" )
+         nCreated := hOld[ "created" ]
+      ENDIF
+   ELSE
+      hb_mutexLock( s_mtxStore )
+      IF hb_HHasKey( s_hStore, cOldSid ) .AND. hb_HHasKey( s_hStore[ cOldSid ], "created" )
+         nCreated := s_hStore[ cOldSid ][ "created" ]
+      ENDIF
+      hb_mutexUnlock( s_mtxStore )
+   ENDIF
+
    IF s_cStorage == "file"
 
-      hEntry := { "exp" => _HixSessionExp( nNow ), "data" => oCtx:hData[ "session" ] }
+      hEntry := { "exp" => _HixSessionExp( nNow ), "created" => nCreated, ;
+                  "data" => oCtx:hData[ "session" ] }
       _HixSessionFileWrite( cNewSid, hEntry )
-      _HixSessionFileDelete( cOldSid )
+      // [A2] Tombstone del SID antiguo: un Save de otro hilo con el SID
+      // viejo no debe revivir la sesión tras la rotación.
+      _HixSessionFileTombstone( cOldSid, nNow )
 
    ELSE
 
       hb_mutexLock( s_mtxStore )
       // [B1.S1] clonar al escribir al store para no compartir referencia
-      s_hStore[ cNewSid ] := { "exp" => _HixSessionExp( nNow ), "data" => hb_HClone( oCtx:hData[ "session" ] ) }
+      s_hStore[ cNewSid ] := { "exp" => _HixSessionExp( nNow ), ;
+                               "created" => nCreated, ;
+                               "data" => hb_HClone( oCtx:hData[ "session" ] ) }
 
       IF hb_HHasKey( s_hStore, cOldSid )
 
@@ -421,7 +659,19 @@ FUNCTION HIX_SessionRotate( oCtx )
    ENDIF
 
    oCtx:hData[ "_sid" ] := cNewSid
-   HIX_SetCookie( oCtx:oReq, s_cName, _HixSidWithRoute( cNewSid ), s_nTtl )
+   HIX_SetCookie( oCtx:oReq, s_cName, _HixSidWithRoute( cNewSid ), s_nTtl, "Strict" )
+
+   // [A13] Invalidar artefactos cacheados ligados al SID antiguo. Un token
+   // CSRF minted antes de este punto lleva el SID viejo en su payload y
+   // fallará HIX_CsrfBound en la próxima request; también limpiamos cualquier
+   // token/stash que un controller haya guardado en oCtx:hData (convención
+   // reservada "_csrf_token" / "_csrf_minted").
+   IF hb_HHasKey( oCtx:hData, "_csrf_token" )
+      hb_HDel( oCtx:hData, "_csrf_token" )
+   ENDIF
+   IF hb_HHasKey( oCtx:hData, "_csrf_minted" )
+      hb_HDel( oCtx:hData, "_csrf_minted" )
+   ENDIF
 
 RETURN NIL
 
@@ -431,13 +681,19 @@ RETURN NIL
 
 STATIC FUNCTION _HixSessionInitStore()
 
-   LOCAL nLifetime
+   LOCAL nLifetime, nMaxLifeMin
 
    IF ! s_lConfigApplied
 
       nLifetime := UConfig( "session", "lifetime", 60 )
       s_nTtl    := nLifetime * 60
       s_nGcDays := UConfig( "session", "gc_days", s_nGcDays )
+      // [A7] max_lifetime en minutos. 0 o ausente → default (24h / 1440 min).
+      // Nunca se desactiva: una sesión siempre tiene cap absoluto.
+      nMaxLifeMin := UConfig( "session", "max_lifetime", 0 )
+      IF nMaxLifeMin > 0
+         s_nMaxLife := nMaxLifeMin * 60
+      ENDIF
       s_lConfigApplied := .T.
 
    ENDIF
@@ -460,17 +716,61 @@ RETURN NIL
 
 // Strip Apache route suffix from SID cookie value (e.g. "abc.i1" -> "abc").
 // MD5 IDs are hex-only so any dot marks a route suffix added by Apache.
+// After stripping, the SID MUST pass _HixSidIsValid — otherwise it is
+// treated as absent and the caller mints a fresh one. This closes C1
+// (dea924d) where a cookie like "pivot/../../victim.txt." reached
+// _HixSessionFilePath and tripped HIX_SafeErase on an attacker path.
 STATIC FUNCTION _HixSidStrip( cSid )
 
-   LOCAL nDot := RAt( ".", cSid )
+   LOCAL cStripped, nDot
 
-   IF nDot > 0
-
-      RETURN Left( cSid, nDot - 1 )
-
+   IF ValType( cSid ) != "C" .OR. Empty( cSid )
+      RETURN ""
    ENDIF
 
-RETURN cSid
+   nDot := RAt( ".", cSid )
+
+   IF nDot > 0
+      cStripped := Left( cSid, nDot - 1 )
+   ELSE
+      cStripped := cSid
+   ENDIF
+
+   IF ! _HixSidIsValid( cStripped )
+      RETURN ""
+   ENDIF
+
+RETURN cStripped
+
+// [C1] SID shape guard. HMAC-SHA256 IDs minted by _HixSessionNewId
+// are 64 hex chars; legacy MD5 IDs were 32. Accept 32..128 hex-only
+// strings and nothing else — no slashes, no dots, no null bytes, no
+// absolute paths. This is the single point that keeps attacker input
+// out of _HixSessionFilePath / _HixSessionFileLoad.
+STATIC FUNCTION _HixSidIsValid( cSid )
+
+   LOCAL i, nLen, c
+
+   IF ValType( cSid ) != "C"
+      RETURN .F.
+   ENDIF
+
+   nLen := Len( cSid )
+
+   IF nLen < 32 .OR. nLen > 128
+      RETURN .F.
+   ENDIF
+
+   FOR i := 1 TO nLen
+      c := SubStr( cSid, i, 1 )
+      IF ! ( ( c >= "0" .AND. c <= "9" ) .OR. ;
+             ( c >= "a" .AND. c <= "f" ) .OR. ;
+             ( c >= "A" .AND. c <= "F" ) )
+         RETURN .F.
+      ENDIF
+   NEXT
+
+RETURN .T.
 
 // Append route suffix to SID for Apache stickysession cookie (e.g. "abc" -> "abc.i1").
 STATIC FUNCTION _HixSidWithRoute( cSid )
@@ -499,10 +799,11 @@ STATIC FUNCTION _HixSessionNewId()
 
    // [§3 A1.15/16] sin fallback hardcodeado — clave configurada o vacía
    cKey := s_cSeed
+   // [H13] Fuente de entropía: OS CSPRNG (HIX_EntropyChunk → RAND_bytes).
    cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
            hb_NToS( hb_MilliSeconds()                 ) + ":" + ;
            hb_NToS( nCount                            ) + ":" + ;
-           hb_NToS( Int( hb_Random() * 1000000       ) )
+           HIX_EntropyChunk()
 
 RETURN hb_HMAC_SHA256( cMsg, cKey )
 
@@ -518,6 +819,7 @@ FUNCTION HIX_MwSessionConfig()
 RETURN { ;
    "storage"       => s_cStorage,         ;
    "ttl"           => s_nTtl,             ;
+   "max_lifetime"  => s_nMaxLife,         ;
    "gc_every"      => s_nGcEvery,         ;
    "config_applied"=> s_lConfigApplied,   ;
    "prefix"        => s_cPrefix,          ;
@@ -544,8 +846,93 @@ FUNCTION HIX_SessionMemSetForTest( cSid, hEntry )
 
 RETURN NIL
 
+// [A1] Test hook: returns a clone of the in-memory entry for cSid.
+FUNCTION HIX_SessionMemGetForTest( cSid )
+
+   LOCAL hEntry := NIL
+
+   IF s_hStore == NIL ; RETURN NIL ; ENDIF
+   IF s_mtxStore == NIL ; s_mtxStore := hb_mutexCreate() ; ENDIF
+
+   hb_mutexLock( s_mtxStore )
+   IF hb_HHasKey( s_hStore, cSid )
+      hEntry := hb_HClone( s_hStore[ cSid ] )
+   ENDIF
+   hb_mutexUnlock( s_mtxStore )
+
+RETURN hEntry
+
+// [A1] Test hook: force storage mode without re-initialising the whole module.
+FUNCTION HIX_SessionSetStorageForTest( cMode )
+   IF ValType( cMode ) == "C" .AND. ! Empty( cMode )
+      s_cStorage := Lower( cMode )
+   ENDIF
+RETURN s_cStorage
+
 FUNCTION HIX_SessionFileGcForTest()
 RETURN _HixSessionFileGc()
+
+// [A2] Test hook: returns .T. if the file-mode SID carries a revoked tombstone.
+FUNCTION HIX_SessionFileIsTombstoneForTest( cSid )
+   LOCAL hEntry := _HixSessionFileLoad( cSid, _HixNow() )
+RETURN hEntry != NIL .AND. hb_HGetDef( hEntry, "revoked", .F. )
+
+// [A4] Test hook: devuelve la semilla activa (para verificar auto-generación).
+FUNCTION HIX_SessionSeedForTest()
+RETURN s_cSeed
+
+// [A12] Test hook: devuelve el estado actual de cifrado.
+FUNCTION HIX_SessionCryptForTest()
+RETURN s_lCrypt
+
+// [A12] Test hook: fuerza el valor de s_lCrypt (solo tests).
+FUNCTION HIX_SessionSetCryptForTest( lVal )
+   IF ValType( lVal ) == "L" ; s_lCrypt := lVal ; ENDIF
+RETURN s_lCrypt
+
+// [A12] Test hook: fuerza la semilla activa (solo tests, para disparar el
+// guard de seed vacío sin depender de la auto-generación A4).
+FUNCTION HIX_SessionSetSeedForTest( cVal )
+   IF ValType( cVal ) == "C" ; s_cSeed := cVal ; ENDIF
+RETURN s_cSeed
+
+// [A12] Test hook: estado del hilo GC periódico.
+FUNCTION HIX_SessionGcThreadActiveForTest()
+RETURN s_hGcThread != NIL
+
+// [A13] Test hook: tamaño efectivo del pool de mutexes de sesión.
+FUNCTION HIX_SessionMtxPoolSizeForTest()
+RETURN iif( s_aFileMtx == NIL, 0, Len( s_aFileMtx ) )
+
+// [A13] Test hook: devuelve el mutex que un SID usaría (identidad por hash).
+FUNCTION HIX_SessionMtxForSidForTest( cSid )
+RETURN _HixSessionFileBucketMtx( cSid )
+
+// [A12] Test hook: ejecuta solo el guard "seed vacío + crypt=.T." sin pasar
+// por todo el Setup (que repoblaría la semilla vía A4). Imita el fragmento
+// defensivo de HIX_MwSessionSetup para que el test T09 pueda cubrirlo.
+FUNCTION HIX_SessionApplyEmptySeedGuardForTest()
+   IF s_lCrypt .AND. Empty( s_cSeed )
+      s_lCrypt := .F.
+   ENDIF
+RETURN s_lCrypt
+
+// [A4] Test hook: limpia el estado de Setup para poder reconfigurar desde cero.
+FUNCTION HIX_SessionResetSetupForTest()
+   s_cSeed := ""
+   s_lConfigApplied := .F.
+RETURN NIL
+
+// [A7] Test hook — fija la vida máxima absoluta para que los tests
+// no esperen 24 horas reales. Setea en segundos.
+FUNCTION HIX_SessionSetMaxLifeForTest( nSecs )
+   IF ValType( nSecs ) == "N" .AND. nSecs > 0
+      s_nMaxLife := nSecs
+   ENDIF
+RETURN s_nMaxLife
+
+FUNCTION HIX_SessionMaxLifeForTest()
+RETURN s_nMaxLife
 
 STATIC FUNCTION _HixNow()
 RETURN Int( hb_TToSec( hb_DateTime() ) )
@@ -638,7 +1025,15 @@ STATIC FUNCTION _HixSessionFileLoad( cSid, nNow )
          BREAK
       ENDIF
 
-      IF ! hb_HHasKey( hEntry, "exp" ) .OR. ! hb_HHasKey( hEntry, "data" )
+      IF ! hb_HHasKey( hEntry, "exp" )
+         hEntry := NIL
+         BREAK
+      ENDIF
+
+      // [A2] Tombstones carry { "exp", "revoked": .T. } sin "data" —
+      // una sesión destruida/rotada deja un marcador que rechaza futuros
+      // Save con copias viejas del hash. El caller inspecciona "revoked".
+      IF ! hb_HGetDef( hEntry, "revoked", .F. ) .AND. ! hb_HHasKey( hEntry, "data" )
          hEntry := NIL
          BREAK
       ENDIF
@@ -654,6 +1049,16 @@ STATIC FUNCTION _HixSessionFileLoad( cSid, nNow )
    hb_mutexUnlock( oMtx )
 
 RETURN hEntry
+
+// [A2] Write a tombstone for cSid — marks the session as revoked so
+// any pending Save with a stale clone gets rejected. Uses the same
+// serialization as regular entries (HMAC + optional Blowfish) so GC
+// and Load behave uniformly. Expiry matches TTL; GC removes it when
+// past, mirroring normal session lifetime.
+STATIC FUNCTION _HixSessionFileTombstone( cSid, nNow )
+   LOCAL hEntry := { "exp" => _HixSessionExp( nNow ), "revoked" => .T. }
+   _HixSessionFileWrite( cSid, hEntry )
+RETURN NIL
 
 STATIC FUNCTION _HixSessionFileWrite( cSid, hEntry )
 

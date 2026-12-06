@@ -16,6 +16,7 @@ FUNCTION HIX_TestDataPool_Run()
    _TestPoolBatch( hCtx )
    _TestPoolMultiple( hCtx )
    _TestPoolConcurrent( hCtx )
+   _TestPoolG9( hCtx )
 
 RETURN hCtx
 
@@ -193,5 +194,54 @@ STATIC PROCEDURE _ConcWriter( cPool, cPrefix, nCount )
    FOR i := 1 TO nCount
       HIX_PoolSet( cPool, cPrefix + hb_NToS( i ), i )
    NEXT
+
+RETURN
+
+
+// ============================================================
+// T-G9 — init-once + destroy-under-lock (Audit G9)
+// ============================================================
+STATIC PROCEDURE _TestPoolG9( hCtx )
+
+   LOCAL hThread, nStart, nElapsed
+
+   //  T-G9.1: HIX_PoolExists on a never-created name does not
+   //  crash and returns .F. — proves the INIT PROCEDURE ran
+   //  (s_mtxMgr non-NIL) before Main() touched the module.
+   HixTU_Check( hCtx, ! HIX_PoolExists( "g9_nonexistent_pool" ), ;
+      "DataPool G9.1 Exists on non-created -> .F. (init-once)", ;
+      ".F.", hb_CStr( HIX_PoolExists( "g9_nonexistent_pool" ) ) )
+
+   //  T-G9.2: HIX_PoolDestroy drains an in-flight batch.
+   //  Main thread holds HIX_PoolLock; background thread calls
+   //  HIX_PoolDestroy — it MUST block on the pool mtx until we
+   //  unlock, then complete. Timing floor = 300ms (sleep below).
+   HIX_PoolCreate( "g9_drain" )
+   HIX_PoolSet( "g9_drain", "k", "v" )
+   HIX_PoolLock( "g9_drain" )
+
+   nStart  := hb_MilliSeconds()
+   hThread := hb_threadStart( {|| HIX_PoolDestroy( "g9_drain" ) } )
+
+   //  Give the thread time to enter HIX_PoolDestroy and sit on
+   //  the pool mtx acquire. If Destroy ignored the mutex, it
+   //  would finish immediately and the pool would be gone here.
+   hb_idleSleep( 0.3 )
+
+   //  Destroy already removed from the manager map (phase 1),
+   //  so Exists returns .F. — but Destroy is STILL blocked
+   //  draining the pool mtx. Our HIX_PoolLock still holds it.
+   HixTU_Check( hCtx, ! HIX_PoolExists( "g9_drain" ), ;
+      "DataPool G9.2 Destroy removes from map before draining", ;
+      ".F.", hb_CStr( HIX_PoolExists( "g9_drain" ) ) )
+
+   //  Release the pool mtx — Destroy's drain acquire wins now.
+   HIX_PoolUnlock( "g9_drain" )
+   hb_threadJoin( hThread )
+
+   nElapsed := hb_MilliSeconds() - nStart
+   HixTU_Check( hCtx, nElapsed >= 250, ;
+      "DataPool G9.3 Destroy waited for batch (>= 250ms)", ;
+      ">=250", hb_NToS( nElapsed ) )
 
 RETURN

@@ -90,6 +90,19 @@ FUNCTION HIX_AccessLog( cIP, cMethod, cPath, cProtocol, nStatus )
    hb_default( @cPath,     "/"       )
    hb_default( @cProtocol, "HTTP/1.1" )
    hb_default( @nStatus,   200       )
+
+   // [H16] Log injection defense. El request parser ya rechaza CRLF
+   // en headers y la mayoria de bytes exoticos en la request line,
+   // pero el path y el metodo pueden contener bytes raros si el
+   // cliente envia un request malformado que sobrevive al parser.
+   // Saneamos aqui para que una sola linea de log sea literalmente
+   // una sola linea (defensa en profundidad). Comillas internas se
+   // escapan para no romper el formato Common Log Format.
+   cIP       := _HixAccessLogSanitize( cIP       )
+   cMethod   := _HixAccessLogSanitize( cMethod   )
+   cPath     := _HixAccessLogSanitize( cPath     )
+   cProtocol := _HixAccessLogSanitize( cProtocol )
+
    dNow  := Date()
    cTime := Time()
    cLine := cIP + " - - " + ;
@@ -104,3 +117,38 @@ FUNCTION HIX_AccessLog( cIP, cMethod, cPath, cProtocol, nStatus )
    hb_mutexUnlock( shMutex )
 
 RETURN NIL
+
+// [H16] Sanea un campo para CLF:
+//   - CR / LF / NUL -> "_" (bloquea log injection multi-linea)
+//   - Chr(34) " -> \" (preserva el delimitador de la request line)
+//   - bytes de control (<0x20) salvo tab -> "_"
+STATIC FUNCTION _HixAccessLogSanitize( cStr )
+
+   LOCAL cOut, cCh, nI, nLen, nCode
+
+   IF cStr == NIL ; RETURN "-" ; ENDIF
+   nLen := Len( cStr )
+   IF nLen == 0   ; RETURN "-" ; ENDIF
+
+   cOut := ""
+
+   FOR nI := 1 TO nLen
+      cCh   := SubStr( cStr, nI, 1 )
+      nCode := Asc( cCh )
+
+      IF cCh == Chr( 34 )                   // "
+         cOut += "\" + Chr( 34 )
+      ELSEIF nCode == 13 .OR. nCode == 10 .OR. nCode == 0
+         cOut += "_"
+      ELSEIF nCode < 32 .AND. nCode != 9     // control, excepto TAB
+         cOut += "_"
+      ELSE
+         cOut += cCh
+      ENDIF
+   NEXT
+
+RETURN cOut
+
+// [H16] Test hook — expone el sanitizador para hix_test_audit_h16.prg.
+FUNCTION HIX_AccessLogSanitizeForTest( cStr )
+RETURN _HixAccessLogSanitize( cStr )

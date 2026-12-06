@@ -1,8 +1,184 @@
-2.5.5  BUG FIX — login CSRF con sesión lazy: HIX_MwSession idempotente
-       + Set-Cookie al nacer la sesión; TFlash:_Sync comparte el bag
-       del formId entre instancias. See changes/2.5.5.md.
-2.5.0  FEATURE — familia WDO completada (los tres drivers production-ready
-       con misma superficie API): MySql, PostgreSql, Sqlite3.
+2.6    Audited Edition: version bump closing audit dea924d (2026-11-25).
+       118/121 risks fixed, 3 deferred. See changes/2.6.md.
+2.5.81 WDO MySQL SSL/TLS verify-ca: fix mysql_ssl_set empty→NULL; use
+       libmariadb64 for OpenSSL-3 certs; pool propagates SSL params.
+       SSL-05/SSL-07 PASS. make_ssl_certs.bat + README_ssl.md. 249/249.
+2.5.80 Formal close of dea924d audit: 118/121 issues fixed, 3 deferred to
+       v2.6/v3.0. Fase 3 cosmetics already closed in group batches
+       (D16, E20, H9, H16). 3914/3914.
+2.5.79 C11 WDO_Pool:Close(nTimeoutMs) drain wait: loop on nBusy==0 via
+       hb_mutexSubscribe on ::hNotify before teardown; default 5s,
+       0=immediate. T54 (8 asserts). 3914/3914.
+2.5.78 MySQL ReportDown honours abort_on_fail:false (OutStd+return, not
+       WDO_AbortStartup). ReportDllFail "Press any key" text removed from
+       both MySQL and PG. 3914/3914.
+2.5.77 Group G closed (17/17). Trust model for credentials and DLLs
+       documented in §22. No code changes (G11 doc-only). 3263/3263.
+2.5.76 G17 startup abort TTY-aware: Inkey(0) guard via isatty + env override
+       (HIX_NO_WAIT_KEY / HIX_INTERACTIVE). WDO_AbortStartup helper.
+       3263/3263.
+2.5.75 G8 pool registry close-before-replace: Close old pool on re-register,
+       fixes resource leak when re-initing same key. 3263/3263.
+2.5.74 G10 pool range clamp: pool_size 1..100, timeout_ms 100..60000;
+       WDO_InitPool*Ex validates and clamps before construction. 3263/3263.
+2.5.73 G9 pool init-once via INIT PROCEDURE; Destroy 2-phase with drain lock
+       prevents double-teardown race. 3263/3263.
+2.5.72 G16 SQLite3 PRAGMA whitelist: journal_mode/synchronous/hmac/kdf
+       values validated against explicit allowlists; unknown values rejected.
+       3260/3260.
+2.5.71 G14 WDO SQL masking in debug logs: literals >4 chars replaced by <S>;
+       FetchAll row cap (default 100k) prevents unbounded memory. 3260/3260.
+2.5.70 G13 WDO error propagation documented end-to-end (H12+F7 prod filter;
+       SetError still throws for handler safety). No code change. 3260/3260.
+2.5.69 G5 MySQL Prepare text-level escape emits warn; PrepareBin recommended
+       for binary safety on server-side stmts. 3260/3260.
+2.5.68 G3 MySQL Transaction propagates Commit() failure to caller
+       (was silently returning block value). 3260/3260.
+2.5.67 G12 warn-no-tls: MySQL logs warn when ssl_mode!=REQUIRED; PG warns
+       on preferred→downgrade. Require-TLS deferred to v3.0. 3260/3260.
+2.5.66 G6 PG connstring injection guard: all params universally quoted;
+       sslmode and client_encoding validated against explicit whitelists.
+       3260/3260.
+2.5.65 G4 multi-statement reject: PG/SQLite detect statement stacking in
+       Query/Exec; MySQL safe by protocol. 3263/3263.
+2.5.64 G15 stmt tracking: stmt array per-connection + pool hook drains
+       live prepared stmts before Release(). 3263/3263.
+2.5.63 G1 per-conn lock not needed: pool Acquire guarantees exclusive
+       per-thread; documented in §20 (no code change). 3263/3263.
+2.5.62 G7 SQLite3 singleton full-op serialization: Prepare/Bind/Step/
+       Fetch/Reset/Finalize all locked under ::hMutex. 3263/3263.
+2.5.61 G2 WDO_Pool Acquire/Close race: re-check lClosed under mutex;
+       Close() idempotent via lClosed flag. 3263/3263.
+2.5.60 F9 gzip max-bytes cap (default 1 MB): bodies over threshold bypass
+       compression entirely. 3260/3260.
+2.5.59 F8 view cache RAM LRU: 128 entries / 16 MB defaults, configurable
+       via HIX_ViewCacheMaxEntries / HIX_ViewCacheMaxBytes. 3256/3256.
+2.5.58 F11 macro validation migrates &() to hb_macroBlock for consistency
+       with the view transpiler. 3246/3246.
+2.5.57 F4 SafeFS extended: 26-drive blacklist, System Volume Info and
+       $Recycle.Bin blocked; HIX_SafeErase used in loader cleanup. 3237/3237.
+2.5.56 F10 view cache anti-collision: 8-char SHA1 suffix + Lower(cPhysFile)
+       key prevents case-sensitive duplicate slots. 3232/3232.
+2.5.55 F1 view cache by content SHA1 sidecar + atomic tmp+rename write,
+       preventing stale-hrb from cached-but-modified source. 3227/3227.
+2.5.54 F6 view asset safe: traversal blocked, absolute paths rejected,
+       output HTML-escaped, paths verified below www root. 3217/3217.
+2.5.53 F7 env default flipped to prod: stack traces and internals hidden
+       unless app.env=dev is explicit. 3200/3200.
+2.5.52 F3 multipart strict boundary: CRLF prefix required per RFC 2046;
+       duplicate fields: first value wins. 3195/3195.
+2.5.51 F2 validator field default-safe HTML encode; nl2br escapes HTML
+       before injecting <br> tags. 3187/3187.
+2.5.50 E20 /hix-ping CORS opt-in: no Access-Control headers by default;
+       requires explicit origin or wildcard in Setup. 3178/3178.
+2.5.49 E19 SafeFS fail-closed: out-of-root paths now reject instead of
+       warn; drive blacklist expanded to a..z. 3171/3171.
+2.5.48 E16 log sanitize: strip CR/LF/ctrl/DEL, truncate at 256 bytes;
+       applied to 7 request-sensitive log call sites. 3164/3164.
+2.5.47 E9 route pattern metachar escape: dot, plus, braces, brackets,
+       pipe, caret, dollar, backslash are literal outside capture groups.
+       3150/3150.
+2.5.46 E8 URoute URL param encoding: RFC 3986 unreserved chars pass,
+       all others percent-encoded. 3135/3135.
+2.5.45 E7 route reload fail-closed: broken JSON returns 400; running
+       config not updated on parse error. 3122/3122.
+2.5.44 E6 route groups atomic swap: THREAD STATIC buffer prevents
+       intermediate pattern exposure during group registration. 3106/3106.
+2.5.43 E13 SSE/LongPoll GC + cap enforcement: 1024 channels/subs default;
+       503 when cap exceeded; GC sweeps dead entries. 3097/3097.
+2.5.42 E12 SSE broadcast snapshot public (HIX_SseBroadcastSnapshot) +
+       active-only filter before iteration. 3081/3081.
+2.5.41 E14 LongPoll push JSON-serializes all data types; counts only
+       live mutex instances (not dead channels). 3076/3076.
+2.5.40 E3 SSE frame format: normalize newlines, multiline data split,
+       event and id fields sanitized. 3068/3068.
+2.5.39 E4 LongPoll timeout hard cap (default 120s) via HIX_LongPollMaxSet;
+       server enforces regardless of client request. 3058/3058.
+2.5.38 E5 LongPoll channel authorization hook: app callback can deny
+       subscribe per-channel (mirrors SSE E2 pattern). 3050/3050.
+2.5.37 E2 SSE channel authorization hook: HIX_SseAuthBlock callback;
+       unauthorized subscribe returns 403 before queue entry. 3044/3044.
+2.5.36 E15 admin login open-redirect: next param restricted to relative
+       paths starting with "/" only. 3038/3038.
+2.5.35 E17 trace module sanitize: strip CR/LF/ctrl, JSON-encode output;
+       same-origin gate via admin mutate check. 3028/3028.
+2.5.34 E18 route action path validation: traversal, null bytes, absolutes
+       rejected in /hix-routes/add. 3020/3020.
+2.5.33 E1 admin mutant endpoints same-origin guard; logout enforced via
+       Origin/Referer check. 3007/3007.
+2.5.32 E11 LongPoll peek bytes aligned to 2048 to cover full HTTP header
+       for protocol classification (was 512). 2999/2999.
+2.5.31 D17 body drain for all methods with Content-Length>0, not just
+       POST/PUT/PATCH. 2993/2993.
+2.5.30 D16 duplicate headers: single-value fields (auth/cookie/content-type)
+       expanded; rest combined per RFC 7230. 2988/2988.
+2.5.29 D15 strict RFC 7230 request-line and header name validation;
+       reject non-token chars before dispatch. 2980/2980.
+2.5.28 D14 headers >8 KB now respond 431 (Request Header Fields Too Large)
+       instead of silently closing. 2954/2954.
+2.5.27 D13 slowloris body deadline covered by existing A1.22; regression
+       test only (no code change). 2947/2947.
+2.5.26 D12 truncated body rejected with 400 before dispatch; ReadBody
+       defended against short reads. 2943/2943.
+2.5.25 D11 HTTP pipelining lost-bytes fix: per-connection pending buffer
+       carries leftover data into the next request. 2938/2938.
+2.5.24 H15 anomaly detector: Setup now accepts lEnabled param (default .T.);
+       Disable/Enable APIs for pause/resume without losing state. 2676/2676.
+2.5.23 H4 API key: SHA-256 stored instead of plaintext; constant-time
+       comparison over all entries; hData stores hash+prefix, never plain key.
+       2670/2670.
+2.5.22 H16 access log sanitize: CR/LF/NUL/ctrl→"_", quote escaped;
+       client IP unified via RealIP() across log and rate-limiter. 2662/2662.
+2.5.21 H1 proxy IP validation: Forwarded/X-Forwarded-For/X-Real-IP parsed
+       strictly; invalid values fall back to peer TCP IP. 2652/2652.
+2.5.20 H6 firewall/proxy fail-closed: invalid filter or proxy entry now
+       logs warn and returns .F. (not silent inert). 2641/2641.
+2.5.19 H12 error leak: prod 5xx strips description from JSON/HTML;
+       HIX_ErrorSysFallback also redacted in prod (app.env default "prod").
+       2633/2633.
+2.5.18 H7 admin password: min length 12 (floor 8); new disable_legacy_login
+       flag blocks HMAC-SHA256 path after PBKDF2 migration. 2623/2623.
+2.5.17 H3 rate-limit per-limiter buckets: global vs Factory isolated;
+       GC amortized every 256 accesses clears expired entries. 2616/2616.
+2.5.16 H10 Host header: format validated (RFC 3986 reg-name) always;
+       strict_host flag errors when allowed_hosts empty. 2610/2610.
+2.5.15 H9 security headers: 6 params (CSP, HSTS, Referrer, Permissions);
+       defaults: HSTS 1y+subdomain, Referrer strict-origin-WC-O. 2603/2603.
+2.5.14 H8 CORS default origin "": MW inactive unless Setup called;
+       lStrictPreflight routes OPTIONS through full pipeline. 2596/2596.
+2.5.13 H11 BodyLimit strict Content-Length parse: rejects "10abc" via
+       _HixParseContentLength (digits only). 2589/2589.
+2.5.12 H13 unified entropy: HIX_EntropyChunk() via OpenSSL RAND_bytes;
+       hb_RandomInt fallback emits one-shot WARN. 2584/2584.
+2.5.11 H5 CSRF lapsus default 0→3600s; strict_bind opt-in fails closed
+       when no session; MW_WEB_ADMIN adds CSRF between Session+Auth.
+       2578/2578.
+2.5.10 H2 JWT exp required: tokens without exp, exp=0 or exp<0 rejected;
+       max_exp cap (default 86400s). 2570/2570.
+2.5.9  A14 cookie hardening: SameSite param, Secure per server TLS state,
+       __Host- prefix opt-in; critical cookies set to SameSite=Strict.
+       2560/2560.
+2.5.8  A13 CSRF-SID invariant: hb_HDel of csrf tokens after SessionRotate;
+       mutex pool 64→256 buckets (−75% collision). 2552/2552.
+2.5.7  A12 session file encrypted by default (Blowfish+HMAC);
+       GC periodic thread (default 300s), shutdown via stop flag. 2546/2546.
+2.5.6  A11 core keys (csrf/jwt/session/token) via CSPRNG (OpenSSL RAND_bytes),
+       persisted atomically in .hix-keys.json. 2537/2537.
+2.5.5  Login CSRF with lazy session: HIX_MwSession idempotent +
+       Set-Cookie on first save; TFlash:_Sync shares bag across instances.
+2.5.4  HTTP framing strict (RFC 9112 §6.1): reject double Content-Length,
+       unimplemented Transfer-Encoding, non-strict CL,
+       corrupt keep-alive after truncated body.
+2.5.3  SQLite3 pool_size > 1 for real per-request isolation; singleton
+       mode preserved at pool_size=1 (default). Transaction() isolated per thread.
+2.5.2  WDO_Sqlite3 contract: Close() on registered singleton no longer
+       destroys pool entry; BindParam type (i/n/s) now binds value not NULL;
+       Transaction() propagates cError on rollback.
+2.5.1  Admin password migrated to PBKDF2-SHA256 (600k iter, OWASP 2026);
+       cookie signature constant-time via HIX_ConstantEq.
+       Auto-migration from HMAC-SHA256 on first login.
+2.5.0  WDO family complete (MySQL, PostgreSQL, SQLite3): all three
+       production-ready with unified API. Prepared statements, pool, cipher support.
 2.4.9  REFACTOR — HIX_Loaders() respeta hixstyle.cache_disk (alineado con
        views/dispatcher). cache_disk=.F. compila en memoria sin tocar
        .cached/loaders/. Default .T. preserva v2.4.8. 2312/2312.
@@ -27,7 +203,7 @@
        keys precedence, no secrets in config.json, CSRF session-bound,
        ACL ext/dotfile blacklist. 2231/2231. See changes/2.4.3.md.
 2.4.2  BUG FIX — rutas con acción .hrb perdían la petición: ExecuteHrb y
-       _HixExecWithTimeout borraban el THREAD STATIC con NIL. Rename hix_* 
+       _HixExecWithTimeout borraban el THREAD STATIC con NIL. Rename hix_*
        en src/compile/.
 2.4.1  SECURITY FIX — hixstyle root ACL leak (config.json served from root).
        _HixCheckACL now 403s root when aAllowDirs != NIL. Breaking:
@@ -107,7 +283,7 @@
        detector peek defaults and promoting WS on plain TCP. See changes/2.1.01.md.
 2.1    Add go_lib_gcc.sh for linux version
        Solved exit server hang linux
-2.0.05 Change order include path. First HB_INCLUDE if it exist 
+2.0.05 Change order include path. First HB_INCLUDE if it exist
 2.0.04 Add app path to show init screen
        Add go_lib_gcc.bat
 2.0.03 Add app name to show init screen

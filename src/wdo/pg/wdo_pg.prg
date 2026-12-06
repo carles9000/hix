@@ -41,10 +41,16 @@ STATIC sl_PoolGuardWarn := .T.
 STATIC s_hDownReported := NIL
 STATIC s_mtxDown
 
+//  [G12] Dedupe por pool-key del WARN "no TLS". Thread-safe vía mutex.
+STATIC s_hWdoPgTlsWarned
+STATIC s_mtxWdoPgTlsWarned
+
 INIT PROCEDURE _WDO_PgInit()
    soMutex         := hb_mutexCreate()
    s_mtxDown       := hb_mutexCreate()
    s_hDownReported := {=>}
+   s_mtxWdoPgTlsWarned := hb_mutexCreate()
+   s_hWdoPgTlsWarned   := {=>}
 RETURN
 
 //	-------------------------------------------------------  //
@@ -87,6 +93,12 @@ CLASS WDO_PG FROM WDO
    DATA oPool                          INIT NIL
    DATA cPoolKey                       INIT "-"
 
+   //  [G15] Prepared stmts vivos sobre esta conn. Release() los Free()
+   //  antes de devolver la conn al pool para evitar que un destructor
+   //  tardío de WDO_PgStmt dispare PQclear/DEALLOCATE sobre una conn
+   //  ya reasignada a otro hilo.
+   DATA aLiveStmts                     INIT {}
+
    DATA cDllPath                       INIT NIL
    DATA cDllSource                     INIT ''
 
@@ -110,6 +122,11 @@ CLASS WDO_PG FROM WDO
    DATA cSslMode                       INIT ''      //  disable|allow|prefer|require|verify-ca|verify-full
    DATA cAppName                       INIT WDO_PG_DEFAULT_APPNAME
    DATA cClientEncoding                INIT ''      //  e.g. UTF8, WIN1252, LATIN1
+   //  [G12] Emite WARN cuando el sslmode efectivo NO fuerza TLS
+   //  (empty, disable, allow, prefer). Valores seguros: require,
+   //  verify-ca, verify-full. Fijar a .F. en apps que conectan sobre
+   //  socket Unix / loopback y aceptan plaintext explícitamente.
+   DATA lWarnNoTls                     INIT .T.
 
    METHOD New( cServer, cUser, cPwd, cDb, nPort, lOpen, cDllPath ) CONSTRUCTOR
    METHOD Open()
@@ -274,15 +291,16 @@ METHOD Open() CLASS WDO_PG
    ::nSysCallConv := hb_SysCallConv()
    ::nSysLong     := hb_SysLong()
 
-   //  Build connstring. libpq parses key=value pairs separated by
-   //  whitespace. Values with spaces/quotes must be single-quoted; the
-   //  known params here are safe to pass raw (no spaces in host/user/
-   //  password typical). The caller is responsible for sanitizing the
-   //  password if it contains quotes — libpq accepts \' as escape.
-   cConnStr := "host="     + ::cServer                              + " " + ;
+   //  [G6] Build connstring con TODOS los valores quoted vía
+   //  `_WdoPgQuoteConn`. libpq parsea `key='value'` y strippea las
+   //  comillas: sin quoting, un host como `evil.com' port=666 host=…`
+   //  stackea claves y redirige la conexión → attacker-controlled DB.
+   //  `sslmode` y `client_encoding` se validan contra whitelist: si el
+   //  caller mete un valor no reconocido, se descarta la clave (WARN).
+   cConnStr := "host="     + _WdoPgQuoteConn( ::cServer   )         + " " + ;
                "port="     + hb_NToS( ::nPort )                     + " " + ;
-               "dbname="   + ::cDatabase                            + " " + ;
-               "user="     + ::cUserName                            + " " + ;
+               "dbname="   + _WdoPgQuoteConn( ::cDatabase )         + " " + ;
+               "user="     + _WdoPgQuoteConn( ::cUserName )         + " " + ;
                "password=" + _WdoPgQuoteConn( ::cPassword )
 
    IF ::nConnectTimeout > 0
@@ -296,7 +314,12 @@ METHOD Open() CLASS WDO_PG
    ENDIF
 
    IF ! Empty( ::cSslMode )
-      cConnStr += " sslmode=" + ::cSslMode
+      IF _WdoPgValidSslMode( ::cSslMode )
+         cConnStr += " sslmode=" + ::cSslMode
+      ELSE
+         _d( "WDO_PG: invalid sslmode '" + ::cSslMode + ;
+             "' discarded. Accepted: disable|allow|prefer|require|verify-ca|verify-full" )
+      ENDIF
    ENDIF
 
    IF ! Empty( ::cAppName )
@@ -304,7 +327,11 @@ METHOD Open() CLASS WDO_PG
    ENDIF
 
    IF ! Empty( ::cClientEncoding )
-      cConnStr += " client_encoding=" + ::cClientEncoding
+      IF _WdoPgValidEncoding( ::cClientEncoding )
+         cConnStr += " client_encoding=" + _WdoPgQuoteConn( ::cClientEncoding )
+      ELSE
+         _d( "WDO_PG: invalid client_encoding '" + ::cClientEncoding + "' discarded" )
+      ENDIF
    ENDIF
 
    ::hConnection := ::PQconnectdb( cConnStr )
@@ -329,6 +356,11 @@ METHOD Open() CLASS WDO_PG
    hb_mutexLock( soMutex )
    snOpen++
    hb_mutexUnlock( soMutex )
+
+   //  [G12] WARN si TLS no está forzado. Dedupe por host:port+user+db.
+   IF ::lWarnNoTls .AND. ! _WdoPgSslEnforces( ::cSslMode )
+      _WdoPgWarnNoTlsOnce( ::cServer, ::nPort, ::cUserName, ::cDatabase, ::cSslMode )
+   ENDIF
 
    //  Register driver as successfully loaded so the server banner shows
    //  it in the "WDO Loaded" line. Idempotent across pool connections.
@@ -488,7 +520,18 @@ METHOD Query( cSql ) CLASS WDO_PG
       RETU NIL
    ENDIF
 
-   IF( ::lLog, _d( 'WDO ' + cSql ), NIL )
+   //  [G4] Rechazar multi-statement SQL (SQL stacking).
+   IF WDO_IsMultiStatement( cSql, .T. )
+      ::SetError( _( 'WDO_ERR_MULTI_STMT_FORBIDDEN', ;
+                     'multi-statement SQL rejected: use Prepare() or separate calls' ) )
+      oStmt         := WDO_PgStmt():New( SELF, cSql, 0 )
+      oStmt:lError  := .T.
+      oStmt:cError  := ::cError
+      WDO_Metric( WDOM_QUERIES_ERRORS )
+      RETU oStmt
+   ENDIF
+
+   IF( ::lLog, _d( 'WDO ' + WDO_MaskSqlLiterals( cSql ) ), NIL )
 
    nT0  := hb_MilliSeconds()
    hRes := ::PQexec( cSql )
@@ -567,7 +610,7 @@ METHOD Prepare( cSql ) CLASS WDO_PG
    cStmtName := "hix_pg_" + hb_NToS( hb_ThreadSelf() ) + "_" + ;
                 hb_NToS( ::nStmtSeq )
 
-   IF( ::lLog, _d( 'WDO PG PREPARE ' + cSql ), NIL )
+   IF( ::lLog, _d( 'WDO PG PREPARE ' + WDO_MaskSqlLiterals( cSql ) ), NIL )
 
    nT0 := hb_MilliSeconds()
 
@@ -627,6 +670,12 @@ METHOD Prepare( cSql ) CLASS WDO_PG
    oStmt:nParamCount  := nParamCount
    oStmt:hParamMap    := hParamMap
    oStmt:aParams      := Array( nParamCount )
+
+   //  [G15] Registrar stmt vivo para que Release() lo Free() antes de
+   //  devolver la conn al pool. Sin esto, un destructor tardío de
+   //  WDO_PgStmt dispararía PQclear + DEALLOCATE sobre una conn ya
+   //  reasignada a otro hilo.
+   AAdd( ::aLiveStmts, oStmt )
 
    ::tLastUsed := hb_DateTime()
 
@@ -1362,8 +1411,9 @@ RETU lOk
 //  _WdoPgReportDown( cHost, nPort )
 //
 //  Prints "==> Error: PostgreSQL not running" to stdout once per
-//  host:port. Protected by s_mtxDown. Aborts the process so a pool
-//  init with N failing connections prints the message exactly once.
+//  host:port. Protected by s_mtxDown. Does NOT abort the process —
+//  the caller returns with ::lConnect=.F. and WDO_InitPoolsFromConfig
+//  honors abort_on_fail. Same semantics as _WdoMySqlReportDown.
 //	-------------------------------------------------------  //
 
 STATIC FUNCTION _WdoPgReportDown( cHost, nPort )
@@ -1405,7 +1455,6 @@ STATIC FUNCTION _WdoPgReportDllFail( cDll, cReason )
 
    IF lFirst
       OutStd( "==> Error: Cannot load PostgreSQL DLL (" + cDll + ": " + cReason + ")" + hb_eol() )
-      OutStd( "Press any key to continue..." + hb_eol() )
    ENDIF
 
 RETU NIL
@@ -1426,7 +1475,7 @@ RETU StrTran( c, "'", "''" )
 //  escape embedded quotes/backslashes with '\' per libpq rules.
 //	-------------------------------------------------------  //
 
-STATIC FUNCTION _WdoPgQuoteConn( cVal )
+FUNCTION _WdoPgQuoteConn( cVal )
 
    LOCAL cOut
 
@@ -1434,10 +1483,82 @@ STATIC FUNCTION _WdoPgQuoteConn( cVal )
       RETU "''"
    ENDIF
 
-   IF "'" $ cVal .OR. "\" $ cVal .OR. " " $ cVal
-      cOut := StrTran( cVal, "\", "\\" )
-      cOut := StrTran( cOut, "'", "\'" )
-      RETU "'" + cOut + "'"
+   //  [G6] Siempre quoting: barato y elimina cualquier vector de
+   //  inyección de claves en la connstring. libpq strippea las
+   //  comillas externas. Un valor "evil' port=666" se envía como
+   //  'evil\' port=666' y libpq lo ve como host literal, no stackea.
+   cOut := StrTran( cVal, "\", "\\" )
+   cOut := StrTran( cOut, "'", "\'" )
+
+RETU "'" + cOut + "'"
+
+//	-------------------------------------------------------  //
+//  [G6] Whitelist sslmode. libpq acepta 6 valores — rechazar todo
+//  lo demás evita que un valor malformado abra la conn en modo
+//  menos seguro de lo esperado.
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoPgValidSslMode( cMode )
+
+   LOCAL cLow := Lower( AllTrim( cMode ) )
+
+RETU cLow $ "disable|allow|prefer|require|verify-ca|verify-full"
+
+//	-------------------------------------------------------  //
+//  [G6] Whitelist client_encoding. PostgreSQL soporta ~40 encodings;
+//  listamos los comunes + ASCII-only. Si el caller necesita algo
+//  exótico, puede invocar `SET client_encoding` post-connect.
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoPgValidEncoding( cEnc )
+
+   LOCAL cUp := Upper( AllTrim( cEnc ) )
+
+   LOCAL cList := "|UTF8|UNICODE|SQL_ASCII|LATIN1|LATIN2|LATIN3|LATIN4|LATIN5|" + ;
+                  "LATIN6|LATIN7|LATIN8|LATIN9|LATIN10|ISO_8859_5|ISO_8859_6|"  + ;
+                  "ISO_8859_7|ISO_8859_8|KOI8R|KOI8U|WIN1250|WIN1251|WIN1252|"  + ;
+                  "WIN1253|WIN1254|WIN1255|WIN1256|WIN1257|WIN1258|WIN866|"    + ;
+                  "WIN874|EUC_JP|EUC_CN|EUC_KR|EUC_TW|BIG5|GB18030|GBK|SJIS|"   + ;
+                  "JOHAB|UHC|"
+
+RETU ( "|" + cUp + "|" ) $ cList
+
+//	-------------------------------------------------------  //
+//  [G12] Devuelve .T. si el sslmode fuerza TLS con validación
+//  de cadena. `require` encripta pero no valida CA; aún así cuenta
+//  como "no plaintext" y se acepta como no-WARN.
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoPgSslEnforces( cMode )
+
+   LOCAL cLow := Lower( AllTrim( cMode ) )
+
+RETU cLow $ "require|verify-ca|verify-full"
+
+//	-------------------------------------------------------  //
+//  [G12] Dedupe por pool-key (host:port/user/db). Un pool con 10
+//  conns no debe spammear 10 WARN idénticos. Thread-safe vía mutex.
+//  Los STATICs y el INIT PROCEDURE están al inicio del fichero
+//  junto al resto de estado global del driver.
+//	-------------------------------------------------------  //
+
+STATIC PROCEDURE _WdoPgWarnNoTlsOnce( cHost, nPort, cUser, cDb, cSslMode )
+
+   LOCAL cKey := cUser + "@" + cHost + ":" + hb_NToS( nPort ) + "/" + cDb
+   LOCAL lFirst := .F.
+
+   hb_mutexLock( s_mtxWdoPgTlsWarned )
+   IF ! hb_HHasKey( s_hWdoPgTlsWarned, cKey )
+      s_hWdoPgTlsWarned[ cKey ] := .T.
+      lFirst := .T.
+   ENDIF
+   hb_mutexUnlock( s_mtxWdoPgTlsWarned )
+
+   IF lFirst
+      _d( "WDO_PG: connection to " + cKey + " is NOT TLS-enforced" + ;
+          iif( Empty( cSslMode ), " (sslmode unset → libpq 'prefer')", ;
+               " (sslmode=" + cSslMode + ")" ) + ;
+          ". Set sslmode=require|verify-ca|verify-full or lWarnNoTls:=.F. to silence." )
    ENDIF
 
-RETU cVal
+RETU

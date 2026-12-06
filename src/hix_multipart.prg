@@ -14,13 +14,22 @@
 
 // ============================================================
 // HIX_ParseMultipart — punto de entrada publico
+//
+// [F3] RFC 2046: el delimitador legitimo es CRLF + "--" + boundary.
+// Solo el primer boundary al inicio del body se acepta sin CRLF previo
+// (seccion 5.1.1 — "first encapsulation"). Buscar "--boundary" en
+// posicion arbitraria permitia a un cliente incluir "--boundary"
+// dentro de la data de una parte (sin CRLF previo) para inyectar
+// partes falsas y sobrescribir campos como role/price.
 // ============================================================
 FUNCTION HIX_ParseMultipart( cBody, cBoundary )
 
    LOCAL aParts  := {}
    LOCAL cDelim  := "--" + cBoundary
+   LOCAL cCRLF   := Chr( 13 ) + Chr( 10 )
+   LOCAL cStrict := cCRLF + cDelim
    LOCAL nPos    := 1
-   LOCAL nNext, cPart, hPart, nSkip
+   LOCAL nNext, cPart, hPart
 
    IF Empty( cBody ) .OR. Empty( cBoundary )
 
@@ -28,8 +37,15 @@ FUNCTION HIX_ParseMultipart( cBody, cBoundary )
 
    ENDIF
 
-   // Localizar el primer boundary
-   nPos := At( cDelim, cBody )
+   // Primer boundary: aceptamos tanto "--boundary" al inicio del body
+   // (RFC 2046 5.1.1) como un "--boundary" precedido de CRLF.
+
+   IF Left( cBody, Len( cDelim ) ) == cDelim
+      nPos := 1
+   ELSE
+      nPos := At( cStrict, cBody )
+      IF nPos > 0 ; nPos += Len( cCRLF ) ; ENDIF
+   ENDIF
 
    IF nPos == 0
 
@@ -52,14 +68,15 @@ FUNCTION HIX_ParseMultipart( cBody, cBoundary )
 
       // Saltar CRLF obligatorio tras boundary
 
-      IF SubStr( cBody, nPos, 2 ) == Chr( 13 ) + Chr( 10 )
+      IF SubStr( cBody, nPos, 2 ) == cCRLF
 
          nPos += 2
 
       ENDIF
 
-      // Localizar el siguiente boundary
-      nNext := _HixMpNextBoundary( cBody, cDelim, nPos )
+      // [F3] Localizar el siguiente delimitador ESTRICTO "CRLF--boundary".
+      // El CRLF forma parte del delimitador y NO del dato de la parte.
+      nNext := _HixMpNextBoundary( cBody, cStrict, nPos )
 
       IF nNext == 0
 
@@ -67,16 +84,10 @@ FUNCTION HIX_ParseMultipart( cBody, cBoundary )
 
       ENDIF
 
-      // Extraer la parte (sin el CRLF previo al boundary)
-      nSkip := 0
-
-      IF SubStr( cBody, nNext - 2, 2 ) == Chr( 13 ) + Chr( 10 )
-
-         nSkip := 2
-
-      ENDIF
-
-      cPart := SubStr( cBody, nPos, nNext - nPos - nSkip )
+      // cPart = bytes desde nPos (tras el CRLF del boundary previo) hasta
+      // el CRLF que precede al siguiente delimitador — ese CRLF ya NO
+      // esta incluido (nNext apunta a la 'C' del CRLF).
+      cPart := SubStr( cBody, nPos, nNext - nPos )
 
       hPart := _HixMpParsePart( cPart )
 
@@ -86,7 +97,8 @@ FUNCTION HIX_ParseMultipart( cBody, cBoundary )
 
       ENDIF
 
-      nPos := nNext
+      // Avanzar al '--' del delimitador recien encontrado (saltar el CRLF).
+      nPos := nNext + Len( cCRLF )
 
    ENDDO
 

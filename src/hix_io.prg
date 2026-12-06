@@ -74,6 +74,18 @@ CLASS THixIO
    DATA lConnClosed INIT .F.
    // [B1.W2] mutex por conexión SSL — serializa Read/Write/Close sobre el SSL*
    DATA oSslMutex   INIT NIL
+   // [D11] Buffer por-conexión para bytes leídos "de más" en un recv
+   // anterior. ReadHeaders lee en chunks de 1024: cuando el cliente
+   // envía request 1 (GET) pegado a request 2 (pipelining), el recv
+   // devuelve ambos; sin este buffer, el inicio de request 2 se
+   // perdía. También acumula el prefijo del body cuando headers y
+   // primeros bytes del body llegan en el mismo recv.
+   DATA cPending    INIT ""
+   // [D14] Flag set by ReadHeaders cuando la acumulación supera
+   // HIX_MAX_HEADER_SIZE sin encontrar CRLFCRLF. El caller
+   // (THixRequest:Read) lo observa y promueve el NIL a
+   // HIX_REQ_ERR_HEADERS_TOOLARGE para que el worker emita 431.
+   DATA lHeadersOverflow INIT .F.
 
    METHOD New( hSocket )
    METHOD Read( nBytes, nTimeout )
@@ -109,6 +121,21 @@ METHOD Read( nBytes, nTimeout ) CLASS THixIO
 
    hb_default( @nTimeout, HIX_DEFAULT_READ_TIMEOUT )
 
+   // [D11] Consumir primero lo pendiente del recv anterior. Si cubre
+   // nBytes, retornamos sin tocar el socket. Si sobra, deja el resto
+   // en el buffer para el siguiente Read/ReadHeaders.
+   IF Len( ::cPending ) > 0
+      IF Len( ::cPending ) >= nBytes
+         cBuf       := Left( ::cPending, nBytes )
+         ::cPending := SubStr( ::cPending, nBytes + 1 )
+         RETURN cBuf
+      ELSE
+         cBuf       := ::cPending
+         nGot       := Len( cBuf )
+         ::cPending := ""
+      ENDIF
+   ENDIF
+
    // Slowloris guard (A1.22): absolute cap on total time reading nBytes.
    nStartMs := hb_MilliSeconds()
 
@@ -125,13 +152,12 @@ METHOD Read( nBytes, nTimeout ) CLASS THixIO
       IF ::lUseSSL .AND. ::hSSLSession != NIL
 
          lErr   := .F.
-         // [B1.W2] Lock SSL* — se libera entre iteraciones para dar hueco
-         // a escritores (broadcast). nTimeout típico WS = 1000ms.
-         hb_mutexLock( ::oSslMutex )
+         // [B4] El mutex se adquiere dentro de _MySslRead solo durante
+         // SSL_READ/SSL_GET_ERROR; el select-wait corre SIN lock. Esto
+         // deja a los writers (p.ej. broadcaster WS) progresar en paralelo.
          BEGIN SEQUENCE WITH {| oE | Break( oE ) }
-            cChunk := _HixSSLRead( ::hSSLSession, ::hSocket, nBytes - nGot, nTimeout, @lErr )
+            cChunk := _HixSSLRead( ::hSSLSession, ::hSocket, nBytes - nGot, nTimeout, @lErr, ::oSslMutex )
          END SEQUENCE
-         hb_mutexUnlock( ::oSslMutex )
 
          IF lErr
             ::lConnClosed := .T.
@@ -210,10 +236,35 @@ RETURN nDrained
 // ------------------------------------------------------------
 METHOD ReadHeaders( nTimeout ) CLASS THixIO
 
-   LOCAL cHeaders := ""
-   LOCAL cBuf, nRead, nStartMs
+   LOCAL cHeaders
+   LOCAL cBuf, nRead, nStartMs, nSep
+   LOCAL cDelim := Chr( 13 ) + Chr( 10 ) + Chr( 13 ) + Chr( 10 )
 
    hb_default( @nTimeout, HIX_DEFAULT_READ_TIMEOUT )
+
+   // [D11] Empezar consumiendo lo pendiente del recv anterior. En HTTP
+   // pipelining el recv() previo pudo devolver "request 1 + request 2"
+   // juntos; en requests con body pequeño pudo devolver "headers + body".
+   // En ambos casos el sobrante quedó en ::cPending. Si ya tenemos los
+   // headers completos ahí, devolvemos sin tocar el socket.
+   cHeaders   := ::cPending
+   ::cPending := ""
+   ::lHeadersOverflow := .F.
+
+   nSep := At( cDelim, cHeaders )
+   IF nSep > 0
+      ::cPending := SubStr( cHeaders, nSep + 4 )
+      RETURN Left( cHeaders, nSep + 3 )
+   ENDIF
+
+   // [D14] Si lo pendiente del recv anterior ya rebasa el límite sin
+   // CRLFCRLF, el peer está haciendo header-flood. No tiene sentido
+   // seguir leyendo del socket.
+   IF Len( cHeaders ) >= HIX_MAX_HEADER_SIZE
+      ::lHeadersOverflow := .T.
+      lw( "ReadHeaders: pending buffer exceeds HIX_MAX_HEADER_SIZE (D14)" )
+      RETURN NIL
+   ENDIF
 
    // Slowloris guard (A1.22): total elapsed budget on top of the per-recv
    // stall timeout. A slow attacker cannot trickle bytes forever below
@@ -231,12 +282,10 @@ METHOD ReadHeaders( nTimeout ) CLASS THixIO
 
       IF ::lUseSSL .AND. ::hSSLSession != NIL
 
-         // [B1.W2] Lock SSL*
-         hb_mutexLock( ::oSslMutex )
+         // [B4] Lock granular dentro de _MySslRead; wait sin lock.
          BEGIN SEQUENCE WITH {| oE | Break( oE ) }
-            cBuf := _HixSSLRead( ::hSSLSession, ::hSocket, 1024, nTimeout )
+            cBuf := _HixSSLRead( ::hSSLSession, ::hSocket, 1024, nTimeout, , ::oSslMutex )
          END SEQUENCE
-         hb_mutexUnlock( ::oSslMutex )
 
          IF cBuf == NIL
 
@@ -260,13 +309,26 @@ METHOD ReadHeaders( nTimeout ) CLASS THixIO
 
       cHeaders += cBuf
 
-      IF Chr( 13 ) + Chr( 10 ) + Chr( 13 ) + Chr( 10 ) $ cHeaders
+      nSep := At( cDelim, cHeaders )
+      IF nSep > 0
 
-         RETURN cHeaders
+         // [D11] Guardar sobrante (body prefix o siguiente request pipelined)
+         // en ::cPending para que lo consuman futuros Read/ReadHeaders.
+         ::cPending := SubStr( cHeaders, nSep + 4 )
+         RETURN Left( cHeaders, nSep + 3 )
 
       ENDIF
 
    ENDDO
+
+   // [D14] Loop salió sin encontrar CRLFCRLF. Si fue por sobrepasar el
+   // límite, marcamos overflow para que el worker emita 431 en lugar de
+   // cerrar silenciosamente — un atacante haciendo header-flood ve 431;
+   // un cliente legítimo con cookie gigante también.
+   IF Len( cHeaders ) >= HIX_MAX_HEADER_SIZE
+      ::lHeadersOverflow := .T.
+      lw( "ReadHeaders: max header size exceeded (D14) bytes=" + hb_NToS( Len( cHeaders ) ) )
+   ENDIF
 
 RETURN NIL
 
@@ -287,14 +349,14 @@ METHOD Write( cData, nTimeout ) CLASS THixIO
 
    IF ::lUseSSL .AND. ::hSSLSession != NIL
 
-      // [B1.W2] Lock SSL* durante todo _HixSSLWrite. SSL_write con
-      // MODE_ENABLE_PARTIAL_WRITE devuelve pronto por chunk; el lock cubre
-      // toda la escritura de este frame para no partirlo entre threads.
-      hb_mutexLock( ::oSslMutex )
+      // [B4] Lock granular dentro de _MySslWrite — cada SSL_WRITE corre
+      // bajo lock, el select-wait entre reintentos corre SIN lock para
+      // no bloquear a readers concurrentes. SSL_write queda atómico a
+      // nivel de chunk (MODE_ENABLE_PARTIAL_WRITE) — un writer completa
+      // su chunk antes de ceder el mutex.
       BEGIN SEQUENCE WITH {| oE | Break( oE ) }
-         lWrOk := _HixSSLWrite( ::hSSLSession, ::hSocket, cData )
+         lWrOk := _HixSSLWrite( ::hSSLSession, ::hSocket, cData, ::oSslMutex )
       END SEQUENCE
-      hb_mutexUnlock( ::oSslMutex )
       RETURN lWrOk
 
    ENDIF
@@ -404,8 +466,6 @@ RETURN nErr == HB_SOCKET_ERR_CONNRESET   .OR. ;
 // ------------------------------------------------------------
 METHOD Close() CLASS THixIO
 
-   LOCAL cDrain
-
    IF ::lUseSSL .AND. ::hSSLSession != NIL
 
       // [B1.W2] Lock SSL* durante shutdown para no colisionar con Read/Write
@@ -424,11 +484,7 @@ METHOD Close() CLASS THixIO
    IF ! Empty( ::hSocket )
 
       hb_socketShutdown( ::hSocket, HB_SOCKET_SHUT_WR )
-      cDrain := Space( 256 )
-
-      DO WHILE hb_socketRecv( ::hSocket, @cDrain, 256, 0, 100 ) > 0
-
-      ENDDO
+      HIX_DrainSocket( ::hSocket )
 
       hb_socketClose( ::hSocket )
       ::hSocket := NIL
@@ -436,6 +492,48 @@ METHOD Close() CLASS THixIO
    ENDIF
 
 RETURN NIL
+
+// ------------------------------------------------------------
+// [B10] Drain acotado: lee hasta HIX_DRAIN_MAX_BYTES o
+// HIX_DRAIN_MAX_MS, lo que ocurra primero. Previene que un peer
+// malicioso mantenga el Close() bloqueado enviando bytes a goteo.
+// ------------------------------------------------------------
+FUNCTION HIX_DrainSocket( hSocket )
+
+   LOCAL cDrain, nRead, nStart, nTotal
+
+   nTotal := 0
+
+   IF Empty( hSocket )
+
+      RETURN 0
+
+   ENDIF
+
+   nStart := hb_MilliSeconds()
+   cDrain := Space( 256 )
+
+   DO WHILE .T.
+
+      IF hb_MilliSeconds() - nStart >= HIX_DRAIN_MAX_MS
+         EXIT
+      ENDIF
+
+      nRead := hb_socketRecv( hSocket, @cDrain, 256, 0, 50 )
+
+      IF nRead <= 0
+         EXIT
+      ENDIF
+
+      nTotal += nRead
+
+      IF nTotal >= HIX_DRAIN_MAX_BYTES
+         EXIT
+      ENDIF
+
+   ENDDO
+
+RETURN nTotal
 
 
 // ============================================================
@@ -465,7 +563,9 @@ FUNCTION HIX_SocketPeekSSL( oIO, nBytes, nTimeoutMs )
 
    DO WHILE .T.
 
-      // [B1.W2] lock SSL* — SSL_peek toca el mismo estado que SSL_read
+      // [B4] lock SSL* solo durante SSL_peek + SSL_get_error. El
+      // hb_socketSelectRead posterior corre SIN lock para no bloquear
+      // writers concurrentes (p.ej. broadcaster WS).
       hb_mutexLock( oIO:oSslMutex )
       BEGIN SEQUENCE WITH {| oE | Break( oE ) }
          nRead := SSL_peek( oIO:hSSLSession, @cBuf, nBytes )
@@ -479,7 +579,9 @@ FUNCTION HIX_SocketPeekSSL( oIO, nBytes, nTimeoutMs )
       ENDIF
 
       // 0 o error: consultamos SSL_get_error para saber si esperar más
+      hb_mutexLock( oIO:oSslMutex )
       nErr := SSL_get_error( oIO:hSSLSession, iif( HB_ISNUMERIC( nRead ), nRead, 0 ) )
+      hb_mutexUnlock( oIO:oSslMutex )
 
       IF nErr == HB_SSL_ERROR_WANT_READ .OR. nErr == HB_SSL_ERROR_NONE
 
@@ -491,8 +593,7 @@ FUNCTION HIX_SocketPeekSSL( oIO, nBytes, nTimeoutMs )
 
          ENDIF
 
-         // Esperamos a que lleguen bytes crudos al socket; SSL_peek
-         // volverá a intentar descifrar en la próxima iteración.
+         // [B4] select SIN lock — writers libres de progresar.
          IF hb_socketSelectRead( oIO:hSocket, Min( nWait, 100 ) ) <= 0
 
             IF hb_MilliSeconds() - nStart >= nTimeoutMs
@@ -548,7 +649,11 @@ STATIC FUNCTION _HixSSLCtxInit( cCertFile, cKeyFile )
    ENDDO
 
    hCtx := SSL_CTX_NEW( HB_SSL_CTX_NEW_METHOD_SSLV23_SERVER )
-   SSL_CTX_SET_OPTIONS( hCtx, hb_bitOr( HB_SSL_OP_NO_TLSv1, HB_SSL_OP_NO_TLSv1_1 ) )
+
+   // [B12] Versión mínima y cipher list desde server.ssl_min_version /
+   // server.ssl_cipher_list (defaults: TLS1.2 + lista moderna AEAD).
+   SSL_CTX_SET_OPTIONS( hCtx, HIX_SSLOptionsMask( UConfig( "server", "ssl_min_version", "TLS1.2" ) ) )
+   SSL_CTX_SET_CIPHER_LIST( hCtx, HIX_SSLCipherList( UConfig( "server", "ssl_cipher_list", "" ) ) )
 
    IF SSL_CTX_USE_PRIVATEKEY_FILE( hCtx, cKeyFile, HB_SSL_FILETYPE_PEM ) != 1
 
@@ -609,8 +714,10 @@ RETURN hSSL
 
 // ------------------------------------------------------------
 // _HixSSLRead — leer nBytes con reintentos WANT_READ/WANT_WRITE
+// [B4] oMtx opcional — reenvia a _MySslRead que hace lock/unlock
+// granular (lock durante SSL_READ, unlock durante el select-wait).
 // ------------------------------------------------------------
-STATIC FUNCTION _HixSSLRead( hSSL, hSocket, nBytes, nMaxMs, lConnError )
+STATIC FUNCTION _HixSSLRead( hSSL, hSocket, nBytes, nMaxMs, lConnError, oMtx )
 
    LOCAL cBuf       := Space( nBytes )
    LOCAL nLen, nErr := 0, nStart, nIterStart, nFastLoops := 0
@@ -622,7 +729,7 @@ STATIC FUNCTION _HixSSLRead( hSSL, hSocket, nBytes, nMaxMs, lConnError )
    DO WHILE .T.
 
       nIterStart := hb_MilliSeconds()
-      nLen := _MySslRead( hSSL, hSocket, @cBuf, 1000, @nErr )
+      nLen := _MySslRead( hSSL, hSocket, @cBuf, 1000, @nErr, oMtx )
 
       IF nLen > 0
 
@@ -667,8 +774,10 @@ RETURN NIL
 
 // ------------------------------------------------------------
 // _HixSSLWrite — escribir cData con reintentos WANT_READ/WANT_WRITE
+// [B4] oMtx opcional — reenvia a _MySslWrite que hace lock/unlock
+// granular (lock durante SSL_WRITE, unlock durante el select-wait).
 // ------------------------------------------------------------
-STATIC FUNCTION _HixSSLWrite( hSSL, hSocket, cData )
+STATIC FUNCTION _HixSSLWrite( hSSL, hSocket, cData, oMtx )
 
    LOCAL nTotal := Len( cData )
    LOCAL nSent  := 0
@@ -679,7 +788,7 @@ STATIC FUNCTION _HixSSLWrite( hSSL, hSocket, cData )
    DO WHILE nSent < nTotal
 
       cChunk := SubStr( cData, nSent + 1 )
-      nLen   := _MySslWrite( hSSL, hSocket, cChunk, 1000, @nErr )
+      nLen   := _MySslWrite( hSSL, hSocket, cChunk, 1000, @nErr, oMtx )
 
       IF nLen > 0
 
@@ -716,11 +825,21 @@ RETURN NIL
 // ------------------------------------------------------------
 // Auxiliares de bajo nivel (adaptadas de uhttpd2/umain.prg)
 // ------------------------------------------------------------
-STATIC FUNCTION _MySslRead( hSSL, hSocket, cBuf, nTimeout, nError )
+// [B4] oMtx opcional — si se pasa, el SSL_READ corre bajo lock y el
+//      wait (hb_socketSelect) corre SIN lock. Antes el caller envolvia
+//      toda la llamada con hb_mutexLock, lo que retenia el mutex durante
+//      el select (hasta nTimeout ms) y bloqueaba writes concurrentes
+//      (p.ej. un broadcaster WS). Patron nuevo: lock SSL_READ, unlock
+//      para select, el caller re-llama si vuelve con TIMEOUT.
+STATIC FUNCTION _MySslRead( hSSL, hSocket, cBuf, nTimeout, nError, oMtx )
 
    LOCAL nErr, nLen
 
-   nLen := SSL_READ( hSSL, @cBuf )
+   IF oMtx != NIL ; hb_mutexLock( oMtx ) ; ENDIF
+   BEGIN SEQUENCE WITH {| oE | Break( oE ) }
+      nLen := SSL_READ( hSSL, @cBuf )
+   END SEQUENCE
+   IF oMtx != NIL ; hb_mutexUnlock( oMtx ) ; ENDIF
 
    IF HB_ISNUMERIC( nLen ) .AND. nLen > 0
 
@@ -728,11 +847,15 @@ STATIC FUNCTION _MySslRead( hSSL, hSocket, cBuf, nTimeout, nError )
 
    ENDIF
 
+   IF oMtx != NIL ; hb_mutexLock( oMtx ) ; ENDIF
    nErr := SSL_GET_ERROR( hSSL, iif( HB_ISNUMERIC( nLen ), nLen, 0 ) )
+   IF oMtx != NIL ; hb_mutexUnlock( oMtx ) ; ENDIF
 
    DO CASE
 
       CASE nErr == HB_SSL_ERROR_WANT_READ .OR. nErr == HB_SSL_ERROR_NONE
+         // [B4] select SIN lock — otros threads pueden tomar el mutex
+         // para SSL_write mientras esperamos bytes.
          nErr := hb_socketSelectRead( hSocket, nTimeout )
 
       IF nErr < 0
@@ -761,50 +884,61 @@ STATIC FUNCTION _MySslRead( hSSL, hSocket, cBuf, nTimeout, nError )
 
 RETURN -1
 
-STATIC FUNCTION _MySslWrite( hSSL, hSocket, cBuf, nTimeout, nError )
+// [B4] oMtx opcional — lock SSL_WRITE + SSL_GET_ERROR, select SIN lock.
+STATIC FUNCTION _MySslWrite( hSSL, hSocket, cBuf, nTimeout, nError, oMtx )
 
    LOCAL nErr, nLen
 
-   nLen := SSL_WRITE( hSSL, cBuf )
+   IF oMtx != NIL ; hb_mutexLock( oMtx ) ; ENDIF
+   BEGIN SEQUENCE WITH {| oE | Break( oE ) }
+      nLen := SSL_WRITE( hSSL, cBuf )
+   END SEQUENCE
+   IF oMtx != NIL ; hb_mutexUnlock( oMtx ) ; ENDIF
 
-   IF nLen <= 0
+   IF HB_ISNUMERIC( nLen ) .AND. nLen > 0
 
-      nErr := SSL_GET_ERROR( hSSL, nLen )
-
-      IF nErr == HB_SSL_ERROR_WANT_READ
-
-         nErr := hb_socketSelectRead( hSocket, nTimeout )
-
-         IF nErr < 0
-
-            nError := hb_socketGetError()
-            RETURN -1
-         ELSE
-            RETURN 0
-
-         ENDIF
-
-      ELSEIF nErr == HB_SSL_ERROR_WANT_WRITE
-         nErr := hb_socketSelectWrite( hSocket, nTimeout )
-
-         IF nErr < 0
-
-            nError := hb_socketGetError()
-            RETURN -1
-         ELSE
-            RETURN 0
-
-         ENDIF
-
-      ELSE
-         nError := 1000 + nErr
-         RETURN -1
-
-      ENDIF
+      RETURN nLen
 
    ENDIF
 
-RETURN nLen
+   IF oMtx != NIL ; hb_mutexLock( oMtx ) ; ENDIF
+   nErr := SSL_GET_ERROR( hSSL, iif( HB_ISNUMERIC( nLen ), nLen, 0 ) )
+   IF oMtx != NIL ; hb_mutexUnlock( oMtx ) ; ENDIF
+
+   IF nErr == HB_SSL_ERROR_WANT_READ
+
+      // [B4] select SIN lock
+      nErr := hb_socketSelectRead( hSocket, nTimeout )
+
+      IF nErr < 0
+
+         nError := hb_socketGetError()
+         RETURN -1
+      ELSE
+         RETURN 0
+
+      ENDIF
+
+   ELSEIF nErr == HB_SSL_ERROR_WANT_WRITE
+      // [B4] select SIN lock
+      nErr := hb_socketSelectWrite( hSocket, nTimeout )
+
+      IF nErr < 0
+
+         nError := hb_socketGetError()
+         RETURN -1
+      ELSE
+         RETURN 0
+
+      ENDIF
+
+   ELSE
+      nError := 1000 + nErr
+      RETURN -1
+
+   ENDIF
+
+RETURN -1
 
 STATIC FUNCTION _MySslAccept( hSSL, hSocket, nTimeout )
 
@@ -853,3 +987,64 @@ STATIC FUNCTION _MySslAccept( hSSL, hSocket, nTimeout )
    ENDIF
 
 RETURN nErr
+
+// ============================================================
+// HIX_SSLOptionsMask — bitmask OP_NO_* para forzar mínimo TLS.
+//
+// Defensivo: siempre deshabilita SSLv2 + SSLv3. A partir de cMin
+// deshabilita las versiones por debajo (TLS1.0, TLS1.1 y, si
+// cMin == "TLS1.3", también TLS1.2).
+//
+// Valores aceptados: "TLS1.0", "TLS1.1", "TLS1.2" (default), "TLS1.3".
+// Cualquier otro cae a "TLS1.2".
+// ============================================================
+FUNCTION HIX_SSLOptionsMask( cMin )
+
+   LOCAL nMask
+
+   hb_default( @cMin, "TLS1.2" )
+   cMin := Upper( AllTrim( cMin ) )
+
+   // Baseline: SSLv2 + SSLv3 siempre fuera.
+   nMask := hb_bitOr( HB_SSL_OP_NO_SSLv2, HB_SSL_OP_NO_SSLv3 )
+
+   DO CASE
+   CASE cMin == "TLS1.3"
+      nMask := hb_bitOr( nMask, HB_SSL_OP_NO_TLSv1 )
+      nMask := hb_bitOr( nMask, HB_SSL_OP_NO_TLSv1_1 )
+      nMask := hb_bitOr( nMask, HB_SSL_OP_NO_TLSv1_2 )
+   CASE cMin == "TLS1.1"
+      nMask := hb_bitOr( nMask, HB_SSL_OP_NO_TLSv1 )
+   CASE cMin == "TLS1.0"
+      // nada — TLS1.0 permitido (uso sólo legacy, NO recomendado).
+   OTHERWISE
+      // TLS1.2 (default) o valor desconocido.
+      nMask := hb_bitOr( nMask, HB_SSL_OP_NO_TLSv1 )
+      nMask := hb_bitOr( nMask, HB_SSL_OP_NO_TLSv1_1 )
+   ENDCASE
+
+RETURN nMask
+
+// ============================================================
+// HIX_SSLCipherList — resuelve la cipher list TLS 1.2.
+//
+// Si cOverride != "", se usa literal. Si "", devuelve la lista
+// recomendada: sólo suites AEAD con PFS (ECDHE + GCM/CHACHA20).
+// TLS 1.3 negocia sus propias ciphersuites — no se tocan aquí.
+// ============================================================
+FUNCTION HIX_SSLCipherList( cOverride )
+
+   hb_default( @cOverride, "" )
+
+   IF ! Empty( cOverride )
+
+      RETURN AllTrim( cOverride )
+
+   ENDIF
+
+RETURN "ECDHE-ECDSA-AES128-GCM-SHA256:" + ;
+       "ECDHE-RSA-AES128-GCM-SHA256:"   + ;
+       "ECDHE-ECDSA-AES256-GCM-SHA384:" + ;
+       "ECDHE-RSA-AES256-GCM-SHA384:"   + ;
+       "ECDHE-ECDSA-CHACHA20-POLY1305:" + ;
+       "ECDHE-RSA-CHACHA20-POLY1305"

@@ -103,7 +103,12 @@ METHOD New( oConn, cSql ) CLASS WDO_Sqlite3Stmt
       RETU SELF
    ENDIF
 
+   // [G7] Prepare se serializa sobre la misma conn: con pool_size=1 (default)
+   // dos hilos entraban concurrentes a sqlite3_prepare_v2 sobre el mismo
+   // sqlite3*. Solo Step tenia lock aplicacion — el resto se entrelazaba.
+   hb_mutexLock( oConn:hMutex )
    nRc := ::SqlitePrepare( cSql, @pStmtOut )
+   hb_mutexUnlock( oConn:hMutex )
 
    IF nRc != SQLITE_OK .OR. ValType( pStmtOut ) != "P"
       ::lError := .T.
@@ -138,7 +143,9 @@ METHOD BindParam( xIdx, xVal, cType ) CLASS WDO_Sqlite3Stmt
       IF Left( cName, 1 ) != ":" .AND. Left( cName, 1 ) != "@" .AND. Left( cName, 1 ) != "$"
          cName := ":" + cName
       ENDIF
+      hb_mutexLock( ::oConn:hMutex )
       nIdx := ::SqliteBindParameterIndex( cName )
+      hb_mutexUnlock( ::oConn:hMutex )
       IF nIdx == 0
          ::lError := .T.
          ::cError := _( 'WDO_ERR_SQLITE_BIND', cName + " (not found)" )
@@ -151,7 +158,9 @@ METHOD BindParam( xIdx, xVal, cType ) CLASS WDO_Sqlite3Stmt
 
    //  Explicit NIL -> NULL regardless of cType.
    IF xVal == NIL
+      hb_mutexLock( ::oConn:hMutex )
       nRc := ::SqliteBindNull( nIdx )
+      hb_mutexUnlock( ::oConn:hMutex )
       RETU nRc == SQLITE_OK
    ENDIF
 
@@ -182,6 +191,7 @@ METHOD BindParam( xIdx, xVal, cType ) CLASS WDO_Sqlite3Stmt
    CASE cType == "N" ; cType := "D"   //  numeric → double
    ENDCASE
 
+   hb_mutexLock( ::oConn:hMutex )
    DO CASE
    CASE cType == "T"
       nRc := ::SqliteBindText( nIdx, hb_CStr( xVal ) )
@@ -198,11 +208,13 @@ METHOD BindParam( xIdx, xVal, cType ) CLASS WDO_Sqlite3Stmt
    OTHERWISE
       //  Tipo desconocido: antes caía a NULL silencioso.
       //  Ahora error explícito para evitar pérdida de datos.
+      hb_mutexUnlock( ::oConn:hMutex )
       ::lError := .T.
       ::cError := _( 'WDO_ERR_SQLITE_BIND', "unknown type '" + cType + "'" )
       ::oConn:SetError( ::cError )
       RETU .F.
    ENDCASE
+   hb_mutexUnlock( ::oConn:hMutex )
 
    IF nRc != SQLITE_OK
       ::lError := .T.
@@ -247,9 +259,11 @@ METHOD Execute() CLASS WDO_Sqlite3Stmt
       RETU .F.
    ENDIF
 
+   // [G7] Ampliar el lock a Step + lecturas de column_count/column_name +
+   // sqlite3_changes. Antes solo Step estaba bajo lock; otro hilo podia
+   // llamar Prepare/Reset sobre la misma conn y pisar la curva del plan.
    hb_mutexLock( ::oConn:hMutex )
    nRc := ::SqliteStep()
-   hb_mutexUnlock( ::oConn:hMutex )
 
    ::lDone := ( nRc == SQLITE_DONE )
    ::lEof  := ::lDone
@@ -268,9 +282,11 @@ METHOD Execute() CLASS WDO_Sqlite3Stmt
       ::lError := .T.
       ::cError := _( 'WDO_ERR_SQLITE_STEP', ;
                      hb_NToS( nRc ) + ": " + ::oConn:SqliteErrmsg() )
+      hb_mutexUnlock( ::oConn:hMutex )
       ::oConn:SetError( ::cError )
       RETU .F.
    ENDIF
+   hb_mutexUnlock( ::oConn:hMutex )
 
 RETU .T.
 
@@ -286,11 +302,17 @@ METHOD Fetch() CLASS WDO_Sqlite3Stmt
 
    aRow := Array( ::nColumns )
 
+   // [G7] Cell reads y Step deben ir en un solo bloque atomico: sin esto
+   // otro hilo podia llamar sqlite3_reset/sqlite3_prepare en el mismo
+   // sqlite3* mientras leiamos columnas de ESTE stmt, dejando el column
+   // data en estado inconsistente (SQLite comparte PCache / mutex interno
+   // a nivel BD, no a nivel stmt).
+   hb_mutexLock( ::oConn:hMutex )
+
    FOR i := 1 TO ::nColumns
       aRow[ i ] := _Sqlite3CellValue( SELF, i - 1 )
    NEXT
 
-   hb_mutexLock( ::oConn:hMutex )
    nRc := ::SqliteStep()
    hb_mutexUnlock( ::oConn:hMutex )
 
@@ -327,6 +349,7 @@ METHOD FetchAll( lAssoc ) CLASS WDO_Sqlite3Stmt
 
    LOCAL aOut := {}
    LOCAL xRow
+   LOCAL nMax := WDO_FetchMaxRows()  //  [G14]
 
    hb_default( @lAssoc, .T. )
 
@@ -336,6 +359,10 @@ METHOD FetchAll( lAssoc ) CLASS WDO_Sqlite3Stmt
          EXIT
       ENDIF
       AAdd( aOut, xRow )
+      IF nMax > 0 .AND. Len( aOut ) >= nMax
+         WDO_FetchMaxRowsWarn( "SQLite3", nMax, Len( aOut ), ::cSql )
+         EXIT
+      ENDIF
    ENDDO
 
 RETU aOut
@@ -399,8 +426,13 @@ METHOD Reset() CLASS WDO_Sqlite3Stmt
       RETU .F.
    ENDIF
 
+   // [G7] Reset libera recursos del plan en la conn — debe serializarse
+   // con Prepare/Bind/Step/Fetch concurrentes sobre el mismo sqlite3*.
+   hb_mutexLock( ::oConn:hMutex )
    ::SqliteReset()
    ::SqliteClearBindings()
+   hb_mutexUnlock( ::oConn:hMutex )
+
    ::lEof   := .T.
    ::lError := .F.
    ::cError := ''
@@ -411,8 +443,24 @@ RETU .T.
 
 METHOD Free() CLASS WDO_Sqlite3Stmt
 
+   LOCAL nPos
+
    IF ValType(::pStmt) == "P" .AND. ! ::lFreed
+      // [G7] sqlite3_finalize sobre el sqlite3* compartido — serializar
+      // para evitar race con Prepare/Step en otro hilo.
+      hb_mutexLock( ::oConn:hMutex )
+
+      // [G15] Desregistrar bajo el mismo lock que mutaciones de aLiveStmts
+      // en Prepare().
+      IF ::oConn:aLiveStmts != NIL
+         nPos := AScan( ::oConn:aLiveStmts, {| x | x == SELF } )
+         IF nPos > 0
+            hb_ADel( ::oConn:aLiveStmts, nPos, .T. )
+         ENDIF
+      ENDIF
+
       ::SqliteFinalize()
+      hb_mutexUnlock( ::oConn:hMutex )
       ::pStmt := NIL
       ::lFreed := .T.
    ENDIF

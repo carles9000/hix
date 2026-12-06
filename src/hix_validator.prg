@@ -19,7 +19,9 @@ CLASS THixValidator
    VAR hInput        // raw input hash (set via Make() or pre-stored)
    VAR hValidated    // cast + validated values
    VAR aErrors       // array of { "field", "message" }
-   VAR hDataFields   // fields marked with "field"/"escapedfield" — only if Passes()
+   VAR hDataFields   // fields marked with "field"/"escapedfield"/"rawfield" — only if Passes()
+                     // [F2] "field" and "escapedfield" => UHtmlEncode (default-safe).
+                     //      "rawfield" => raw value (explicit opt-in for HTML pass-through).
    VAR oReq          // THixRequest for SendErrors
    VAR xResume       // resume value: validated scalar (1 field) or hash (multi), NIL if fails
 
@@ -125,7 +127,7 @@ METHOD Make( hInput ) CLASS THixValidator
 
       ENDIF
 
-      // Register field/escapedfield/resume as metadata (do not skip validation)
+      // Register field/escapedfield/rawfield/resume as metadata (do not skip validation)
       _ValScanFieldMarker( aTokens, cKey, hFieldMarkers )
       _ValScanResumeMarker( aTokens, cKey, hResumeMarkers )
 
@@ -182,11 +184,16 @@ METHOD Make( hInput ) CLASS THixValidator
 
       FOR EACH cKey IN hb_HKeys( hFieldMarkers )
 
-         IF hFieldMarkers[ cKey ] == "escapedfield"
+         // [F2] default-safe: "field" and "escapedfield" apply UHtmlEncode
+         //      to string values. Non-string casts (number/date/bool) keep
+         //      their type — they are already HTML-safe. Only the explicit
+         //      "rawfield" marker leaves string values untouched.
+         IF hFieldMarkers[ cKey ] == "rawfield" ;
+            .OR. ValType( ::hValidated[ cKey ] ) != "C"
 
-            ::hDataFields[ cKey ] := UHtmlEncode( UStr( ::hValidated[ cKey ] ) )
-         ELSE
             ::hDataFields[ cKey ] := ::hValidated[ cKey ]
+         ELSE
+            ::hDataFields[ cKey ] := UHtmlEncode( ::hValidated[ cKey ] )
 
          ENDIF
 
@@ -497,7 +504,7 @@ RETURN AScan( aS, {| s | s == cLow } ) > 0 .OR. Left( cLow, 6 ) == "round:"
 
 
 STATIC FUNCTION _ValIsFieldMarkerToken( cLow )
-RETURN cLow == "field" .OR. cLow == "escapedfield" .OR. cLow == "resume"
+RETURN cLow == "field" .OR. cLow == "escapedfield" .OR. cLow == "rawfield" .OR. cLow == "resume"
 
 
 STATIC FUNCTION _ValScanFieldMarker( aTokens, cKey, hFieldMarkers )
@@ -508,7 +515,7 @@ STATIC FUNCTION _ValScanFieldMarker( aTokens, cKey, hFieldMarkers )
 
       cLow := Lower( AllTrim( UStr( aTokens[ i ] ) ) )
 
-      IF cLow == "field" .OR. cLow == "escapedfield"
+      IF cLow == "field" .OR. cLow == "escapedfield" .OR. cLow == "rawfield"
 
          hFieldMarkers[ cKey ] := cLow
 

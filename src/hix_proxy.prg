@@ -9,21 +9,34 @@
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
 
-STATIC saProxyFilter := NIL
-STATIC slProxyActive := .F.
+#include "hix_logger.ch"
+
+STATIC saProxyFilter  := NIL
+STATIC slProxyActive  := .F.
+STATIC slProxyLastOk  := .T.    // [H6] resultado del ultimo Init
+STATIC scProxyLastErr := ""     // [H6] lista que fallo (para diagnostico)
 
 // Carga la lista de proxies de confianza (IPs/CIDRs separados por espacio).
 // Llamar en _Init() antes de Start().
+//
+// [H6] Devuelve .T. si la lista se aplico (incluye el caso "vacia").
+// Devuelve .F. si la lista no era vacia pero el parse fallo — en ese
+// caso `HIX_IsTrustedProxy` devuelve .F. para toda IP (fail-closed:
+// nadie es "trusted" si no podemos cargar la lista) y se emite un
+// WARN. Antes la funcion devolvia NIL en silencio y el operador
+// asumia que sus proxies estaban reconocidos.
 FUNCTION HIX_ProxyInit( cTrustedList )
 
    LOCAL aOut
 
-   slProxyActive := .F.
-   saProxyFilter := NIL
+   slProxyActive  := .F.
+   saProxyFilter  := NIL
+   slProxyLastOk  := .T.
+   scProxyLastErr := ""
 
    IF Empty( cTrustedList )
 
-      RETURN NIL
+      RETURN .T.
 
    ENDIF
 
@@ -31,10 +44,16 @@ FUNCTION HIX_ProxyInit( cTrustedList )
 
       saProxyFilter := aOut
       slProxyActive := .T.
+      RETURN .T.
 
    ENDIF
 
-RETURN NIL
+   slProxyLastOk  := .F.
+   scProxyLastErr := cTrustedList
+   lw( "proxy init: invalid trusted_proxies '" + cTrustedList + ;
+       "' — no IP will be treated as trusted" )
+
+RETURN .F.
 
 // .T. si cIP pertenece a la lista de proxies de confianza.
 FUNCTION HIX_IsTrustedProxy( cIP )
@@ -46,6 +65,16 @@ FUNCTION HIX_IsTrustedProxy( cIP )
    ENDIF
 
 RETURN HIX_IsIPInRanges( cIP, saProxyFilter )
+
+// [H6] Test hooks — expone estado interno para hix_test_audit_h6.prg.
+FUNCTION HIX_ProxyIsActiveForTest()
+RETURN slProxyActive
+
+FUNCTION HIX_ProxyLastOkForTest()
+RETURN slProxyLastOk
+
+FUNCTION HIX_ProxyLastErrForTest()
+RETURN scProxyLastErr
 
 // Parsea RFC 7239 Forwarded: header.
 // Devuelve hash con keys "for", "proto", "host", "by", "port" (los presentes).

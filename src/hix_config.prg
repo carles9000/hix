@@ -19,8 +19,18 @@
  -----------------------------------------------------------*/
 #INCLUDE 'error.ch'
 #INCLUDE 'hix_logger.ch'
+#INCLUDE 'hbdyn.ch'
 
-STATIC s_hConfig := { => }
+STATIC s_hConfig      := { => }
+STATIC s_mtxSave      := NIL
+STATIC s_pKernel32    := NIL
+
+INIT PROCEDURE _HixConfigGlobalInit()
+   s_mtxSave := hb_mutexCreate()
+#if defined( __PLATFORM__WINDOWS )
+   s_pKernel32 := hb_LibLoad( "kernel32.dll" )
+#endif
+RETURN
 
 // ------------------------------------------------------------------ //
 // HIX_FileConfig — absolute path of hix.json
@@ -165,10 +175,15 @@ RETURN hCfg
 
 // ------------------------------------------------------------------ //
 // HIX_SaveConfig — write JSON with header.
+// [A6] Atomic: write to <file>.tmp then rename over the target so readers
+// never see a half-written file. A process-wide mutex serializes writers
+// to avoid two threads racing on the same .tmp.
 // ------------------------------------------------------------------ //
 FUNCTION HIX_SaveConfig( hCfg, cFile )
 
    LOCAL cOut
+   LOCAL cTmp
+   LOCAL lOk := .F.
    LOCAL cEol := Chr( 13 ) + Chr( 10 )
    LOCAL cHeader := '/* ----------------------------------------------' + cEol + ;
                      ' | hix.json -- HIX Web Server Configuration' + cEol + ;
@@ -185,7 +200,65 @@ FUNCTION HIX_SaveConfig( hCfg, cFile )
 
    hb_default( @cFile, HIX_FileConfig() )
 
-RETURN hb_MemoWrit( cFile, cOut )
+   cTmp := cFile + ".tmp"
+
+   IF s_mtxSave != NIL
+      hb_mutexLock( s_mtxSave )
+   ENDIF
+
+   DO WHILE .T.
+
+      IF ! hb_MemoWrit( cTmp, cOut )
+         le( "HIX_SaveConfig: no se pudo escribir '" + cTmp + "'" )
+         EXIT
+      ENDIF
+
+      IF ! _HixAtomicRename( cTmp, cFile )
+         le( "HIX_SaveConfig: no se pudo renombrar '" + cTmp + "' -> '" + cFile + "'" )
+         FErase( cTmp )
+         EXIT
+      ENDIF
+
+      lOk := .T.
+      EXIT
+
+   ENDDO
+
+   IF s_mtxSave != NIL
+      hb_mutexUnlock( s_mtxSave )
+   ENDIF
+
+RETURN lOk
+
+// ------------------------------------------------------------------ //
+// _HixAtomicRename — atomic rename-replace cross-platform.
+// Windows: MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING|
+//                      MOVEFILE_WRITE_THROUGH).
+// POSIX:   rename() es atómico sobre destino existente -> FRename.
+// ------------------------------------------------------------------ //
+#define MOVEFILE_REPLACE_EXISTING  0x1
+#define MOVEFILE_WRITE_THROUGH     0x8
+
+STATIC FUNCTION _HixAtomicRename( cSrc, cDst )
+
+#if defined( __PLATFORM__WINDOWS )
+   LOCAL nRc
+
+   IF s_pKernel32 != NIL
+      nRc := hb_DynCall( { "MoveFileExA", s_pKernel32, ;
+                           hb_bitOr( HB_DYN_CTYPE_INT, HB_DYN_CALLCONV_STDCALL ), ;
+                           HB_DYN_CTYPE_CHAR_PTR, HB_DYN_CTYPE_CHAR_PTR, HB_DYN_CTYPE_INT }, ;
+                         cSrc, cDst, ;
+                         hb_bitOr( MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH ) )
+      RETURN hb_bitAnd( nRc, 0xFF ) != 0
+   ENDIF
+
+   // Fallback: delete + rename (no atómico, última opción).
+   IF File( cDst ) ; FErase( cDst ) ; ENDIF
+RETURN FRename( cSrc, cDst ) == 0
+#else
+RETURN FRename( cSrc, cDst ) == 0
+#endif
 
 // ------------------------------------------------------------------ //
 // _HixConfigCrash — hard error for missing section/key.

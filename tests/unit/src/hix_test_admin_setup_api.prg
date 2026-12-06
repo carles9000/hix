@@ -56,7 +56,7 @@ STATIC PROCEDURE _TestSuccessJson( hCtx )
    _ClearAdminCreds()
 
    oMock := TMockReq():New( "POST", HIX_PATH_SETUP_API, "" )
-   oMock:cBody := '{"user":"admin","password":"secret1"}'
+   oMock:cBody := '{"user":"admin","password":"secret12charsOk"}'
    oMock:hHeaders[ "content-type" ] := "application/json"
 
    HIX_AdminSetupApi( oMock )
@@ -99,7 +99,7 @@ STATIC PROCEDURE _TestAlreadyConfigured( hCtx )
    HIX_GetConfig()[ "admin" ][ "secret"   ] := "cafebabe"
 
    oMock := TMockReq():New( "POST", HIX_PATH_SETUP_API, "" )
-   oMock:cBody := '{"user":"other","password":"newpass"}'
+   oMock:cBody := '{"user":"other","password":"newpass12345"}'
    oMock:hHeaders[ "content-type" ] := "application/json"
 
    HIX_AdminSetupApi( oMock )
@@ -149,7 +149,7 @@ STATIC PROCEDURE _TestPasswordShort( hCtx )
    HIX_AdminSetupApi( oMock )
 
    HixTU_Check( hCtx, oMock:nStatus == 422, ;
-      "SetupApi: password <6 → 422", "422", hb_NToS( oMock:nStatus ) )
+      "SetupApi: password <12 → 422", "422", hb_NToS( oMock:nStatus ) )
 
    hResp := hb_jsonDecode( oMock:cBodyResp )
    HixTU_Check( hCtx, HB_ISHASH( hResp ) .AND. hb_HGetDef( hResp, "error", "" ) == "password_short", ;
@@ -212,7 +212,7 @@ STATIC PROCEDURE _TestSuccessFormBody( hCtx )
    _ClearAdminCreds()
 
    oMock := TMockReq():New( "POST", HIX_PATH_SETUP_API, "" )
-   oMock:cBody := "user=admin&password=secret1"
+   oMock:cBody := "user=admin&password=secret12charsOk"
    oMock:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
 
    HIX_AdminSetupApi( oMock )

@@ -15,8 +15,11 @@
 // ============================================================
 // _HixResourceSecret -- shared app_key (same as CSRF).
 // ============================================================
+// [C2] No fallback — a published default lets anyone mint resource
+// tokens for a misconfigured instance. Return "" so HIX_TokenMake/Valid
+// fails loudly instead of signing with a public secret.
 STATIC FUNCTION _HixResourceSecret()
-RETURN HIX_KeyGet( "resource", "H!x@RES@2026" )
+RETURN HIX_KeyGet( "resource", "" )
 
 // ============================================================
 // HIX_ResourceHtml -- signs cId and returns a hidden input.

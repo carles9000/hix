@@ -139,8 +139,12 @@ STATIC PROCEDURE _HFF4Truncation( hCtx )
    oReq := THixRequest():New( oIO, "127.0.0.1" )
    oReq:Read()
    cRead := oReq:ReadBody()
-   HixTU_Check( hCtx, Len( cRead ) == 500, ;
-      "F4 T13: truncated body returns 500 bytes", "500", hb_NToS( Len( cRead ) ) )
+   // [D12 v2.5.26] Body truncado descarta los bytes parciales — antes
+   // devolvia 500 bytes al handler, ahora "" para que ningun handler
+   // procese un body a medio llegar. nReadError + lKeepAlive=.F.
+   // siguen siendo los indicadores canonicos (T13b/T13c).
+   HixTU_Check( hCtx, Len( cRead ) == 0, ;
+      "F4 T13: truncated body discards partial (D12)", "0", hb_NToS( Len( cRead ) ) )
    HixTU_Check( hCtx, oReq:nReadError == HIX_REQ_ERR_TRUNCATED, ;
       "F4 T13b: truncated -> TRUNCATED error", ;
       hb_NToS( HIX_REQ_ERR_TRUNCATED ), hb_NToS( oReq:nReadError ) )

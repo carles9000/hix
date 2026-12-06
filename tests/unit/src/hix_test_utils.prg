@@ -23,6 +23,7 @@ CLASS TMockIO
    DATA lClosed      INIT .F.
    DATA lWriteFail   INIT .F.
    DATA lUseSSL      INIT .F.   // v2.4.3 — scheme fix (Fix 3)
+   DATA lHeadersOverflow INIT .F.   // v2.5.28 D14 — parity con THixIO
 
    METHOD New( cHeaders, cBody )
    METHOD ReadHeaders( nTimeout )
@@ -77,6 +78,7 @@ RETURN Self
 CLASS TMockRequest
    DATA cPath           INIT "/"
    DATA cMethod         INIT "GET"
+   DATA cProtocol       INIT "HTTP/1.1"
    DATA cIP             INIT "127.0.0.1"
    DATA hHeaders        INIT {=>}
    DATA hCookies        INIT NIL
@@ -98,6 +100,7 @@ CLASS TMockRequest
    DATA cRawBody        INIT ""
    DATA oIO             INIT NIL
    DATA cProtoScheme    INIT ""   // "" | "https" — controla IsHttps() en tests
+   DATA oEchoMutex      INIT NIL  // [D18] se crea en New() — fallback NIL para tests legacy
 
    METHOD New( cPath, cMethod )
    METHOD Respond( xData, nStatus, cMime, hExtra )
@@ -113,6 +116,19 @@ CLASS TMockRequest
    METHOD Redirect( cUrl )
    METHOD RealIP()    INLINE ::cIP
    METHOD IsHttps()   INLINE ::cProtoScheme == "https"
+   // [E1] HIX_AdminMutateCheck llama oReq:Scheme() para construir el
+   // expected origin. El mock refleja cProtoScheme como la clase real.
+   METHOD Scheme()    INLINE iif( ::cProtoScheme == "https", "https", "http" )
+   // [H11] Mock de ContentLength — parse básico del header para
+   // alinearse con THixRequest:ContentLength. No usa Val() para
+   // reflejar el fix estricto de la clase real.
+   METHOD ContentLength()
+   // [D18] mirrors de los metodos atomicos de THixRequest para que
+   // los tests puedan ejercer oReq:EchoAppend / EchoTakeAndClear /
+   // EchoReset sin instanciar la clase real.
+   METHOD EchoAppend( cData )
+   METHOD EchoTakeAndClear()
+   METHOD EchoReset()
 ENDCLASS
 
 METHOD New( cPath, cMethod ) CLASS TMockRequest
@@ -125,6 +141,41 @@ METHOD New( cPath, cMethod ) CLASS TMockRequest
    ::hExtraHeaders := {=>}
    ::hFormBody     := {=>}
    ::hCookies      := NIL
+   ::oEchoMutex    := hb_mutexCreate()   // [D18]
+RETURN Self
+
+// [D18] atomic append/take/reset — mismo contrato que THixRequest
+METHOD EchoAppend( cData ) CLASS TMockRequest
+   IF ::oEchoMutex == NIL
+      ::cEchoBuffer += cData
+      RETURN Self
+   ENDIF
+   hb_mutexLock( ::oEchoMutex )
+   ::cEchoBuffer += cData
+   hb_mutexUnlock( ::oEchoMutex )
+RETURN Self
+
+METHOD EchoTakeAndClear() CLASS TMockRequest
+   LOCAL cOut
+   IF ::oEchoMutex == NIL
+      cOut := ::cEchoBuffer
+      ::cEchoBuffer := ""
+      RETURN cOut
+   ENDIF
+   hb_mutexLock( ::oEchoMutex )
+   cOut := ::cEchoBuffer
+   ::cEchoBuffer := ""
+   hb_mutexUnlock( ::oEchoMutex )
+RETURN cOut
+
+METHOD EchoReset() CLASS TMockRequest
+   IF ::oEchoMutex == NIL
+      ::cEchoBuffer := ""
+      RETURN Self
+   ENDIF
+   hb_mutexLock( ::oEchoMutex )
+   ::cEchoBuffer := ""
+   hb_mutexUnlock( ::oEchoMutex )
 RETURN Self
 
 METHOD Respond( xData, nStatus, cMime, hExtra ) CLASS TMockRequest
@@ -211,6 +262,23 @@ METHOD Redirect( cUrl ) CLASS TMockRequest
    ::lResponded := .T.
    ::cBody      := cUrl
 RETURN Self
+
+// [H11] Igual que THixRequest:ContentLength — parser estricto; si
+// el header no es puramente numérico, devolver 0 (no la basura que
+// Val("10abc") daría).
+METHOD ContentLength() CLASS TMockRequest
+   LOCAL cCL := Lower( hb_HGetDef( ::hHeaders, "content-length", "" ) )
+   LOCAL i, cCh
+   IF Empty( cCL )
+      RETURN 0
+   ENDIF
+   FOR i := 1 TO Len( cCL )
+      cCh := SubStr( cCL, i, 1 )
+      IF ! ( cCh $ "0123456789" )
+         RETURN 0
+      ENDIF
+   NEXT
+RETURN Val( cCL )
 
 // -------------------------------------------------------
 // Shared test helpers — used by all integrated test files

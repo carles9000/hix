@@ -590,6 +590,25 @@ STATIC FUNCTION _HixCheckACL( oReq, cPath, cRelDir, aDenyDirs, aAllowDirs )
 
    ENDIF
 
+   // [C4] dotfile + ext blacklist aplican SIEMPRE, incluso en modo clasico
+   // sin hixstyle. Antes vivian dentro del IF aAllowDirs != NIL y una
+   // instancia sin AllowDir servia /.env, /data.dbf, /key.pem, etc.
+   IF _HixPathHasDotfile( cPath )
+
+      lw( "Dispatch: dotfile bloqueado [" + cPath + "]" )
+      HIX_HttpError( oReq, 403 )
+      RETURN .F.
+
+   ENDIF
+
+   IF _HixExtBlacklisted( cPath )
+
+      lw( "Dispatch: extension bloqueada [" + cPath + "]" )
+      HIX_HttpError( oReq, 403 )
+      RETURN .F.
+
+   ENDIF
+
    IF aAllowDirs != NIL
 
       // Hixstyle whitelist activa: la raíz de www/ está siempre prohibida.
@@ -607,25 +626,6 @@ STATIC FUNCTION _HixCheckACL( oReq, cPath, cRelDir, aDenyDirs, aAllowDirs )
       IF ! _HixWhitelistMatch( aAllowDirs, cRelDir )
 
          lw( "Dispatch: directorio no en whitelist [" + cPath + "]" )
-         HIX_HttpError( oReq, 403 )
-         RETURN .F.
-
-      ENDIF
-
-      // v2.4.3 — dotfile check (filename o cualquier segmento intermedio
-      // que empiece por "."). Cubre /public/.env, /public/.git/config, etc.
-      IF _HixPathHasDotfile( cPath )
-
-         lw( "Dispatch: dotfile bloqueado [" + cPath + "]" )
-         HIX_HttpError( oReq, 403 )
-         RETURN .F.
-
-      ENDIF
-
-      // v2.4.3 — blacklist de extensiones peligrosas (data/code/crypto).
-      IF _HixExtBlacklisted( cPath )
-
-         lw( "Dispatch: extension bloqueada [" + cPath + "]" )
          HIX_HttpError( oReq, 403 )
          RETURN .F.
 
@@ -759,7 +759,9 @@ STATIC FUNCTION _HixServeStaticFile( oReq, cPhysical, cExt )
 
       ld( "Chunked [" + cExt + "]: " + cPhysical )
 
-      IF _HixCanGzip( cMime, oReq )
+      // [F9] Pasar tamaño: gzip_max_bytes bypass evita cargar
+      // ficheros gigantes en RAM solo para comprimir.
+      IF _HixCanGzip( cMime, oReq, hb_FSize( cPhysical ) )
 
          cResult     := hb_MemoRead( cPhysical )
          cCompressed := HIX_GzipCompress( cResult )
@@ -857,9 +859,43 @@ STATIC FUNCTION _HixExecWithTimeout( oHrb, nMs, cPath, hClass, oReq )
       // silencioso que se acumula con cada timeout.
       _HixAbortMapSet( nChildId, .T. )
       aShared[ 3 ] := HIX_ZombieAdd( cPath, nMs, tStart )
+
+      // [D5] posta EG_QUIT al hilo hijo. hb_threadQuitRequest marca
+      // pThread->fActive y el VM lo checkea entre opcodes y en los
+      // yield points de IO/mutex. Handlers bloqueados en:
+      //   - oIO:Read / Write    -> raise QUIT en el próximo syscall
+      //   - hb_mutexSubscribe   -> raise QUIT al despertar
+      //   - DB primitives       -> raise QUIT al volver al VM
+      // Handlers en bucle CPU puro sin yields NO se interrumpen —
+      // esos siguen dependiendo del gate cooperativo HixShouldAbort
+      // (A1.26). hb_idleSleep tampoco se interrumpe (uninterruptible
+      // usleep en Harbour).
+      //
+      // Orden: QuitRequest debe ir ANTES de Detach. Detach solo marca
+      // el flag "release on exit" en el PHB_THREADSTATE; no libera el
+      // handle mientras el hilo esté activo. Pero mantener la llamada
+      // en este orden deja el contrato más explícito.
+      hb_threadQuitRequest( hThread )
+
       hb_mutexUnlock( hMutex )
       hb_threadDetach( hThread )
       lw( "Timeout [" + hb_NToS( nMs ) + "ms]: " + cPath )
+
+      // [D8] forzar close del keep-alive. El worker HTTP, tras el 504,
+      // continua el bucle DO WHILE lKeepAlive — reusaria el mismo
+      // socket para el siguiente request mientras el hijo zombie
+      // sigue vivo con la referencia a oIO. El zombie podria escribir
+      // (chunks sin pasar por Respond, HIX_EchoAdd flusheado, etc.)
+      // sobre el socket en medio del request siguiente.
+      // D7 bloquea la ruta oReq:Respond con mutex, pero no las
+      // escrituras directas a oIO. Cerrar keep-alive aqui garantiza
+      // que el worker salga del bucle tras emitir el 504 y haga
+      // oIO:Close(): el cliente abre socket nuevo, el zombie ya no
+      // puede meter bytes en ninguna conversacion viva.
+      IF oReq != NIL
+         oReq:lKeepAlive := .F.
+      ENDIF
+
       HIX_Throw( HIX_NewError( ;
          "Execution timeout after " + hb_NToS( nMs ) + "ms", ;
          "Dispatcher", 504, "Execute" ) )
@@ -1287,14 +1323,25 @@ RETURN {| oCtx | oDisp:ExecutePrg( cFile, oCtx:oReq, hClass ) }
 // ------------------------------------------------------------
 // Returns Cache-Control header value based on environment.
 // dev → no-store (browser never caches, changes visible immediately)
-// prod → public, max-age=3600
+// prod → public, max-age=3600. [F7] Default "prod" fail-closed.
 STATIC FUNCTION _HixCacheControl()
-RETURN iif( UConfig( "app", "env", "dev" ) == "dev", "no-store", "public, max-age=3600" )
+RETURN iif( Lower( UConfig( "app", "env", "prod" ) ) == "dev", "no-store", "public, max-age=3600" )
 
-STATIC FUNCTION _HixCanGzip( cMime, oReq )
-RETURN UConfig( "server", "gzip", .F. ) .AND. ;
-      HIX_GzipShouldCompress( cMime ) .AND. ;
-      "gzip" $ Lower( oReq:Header( "accept-encoding", "" ) )
+// [F9] nSize opcional — bypass si el fichero supera gzip_max_bytes
+// (default 1 MB). Evita cargar el fichero entero en RAM solo para
+// comprimirlo. Caller con nSize=NIL (dinamicos) salta el check.
+STATIC FUNCTION _HixCanGzip( cMime, oReq, nSize )
+   LOCAL nMax
+   IF ! ( UConfig( "server", "gzip", .F. ) .AND. ;
+          HIX_GzipShouldCompress( cMime ) .AND. ;
+          "gzip" $ Lower( oReq:Header( "accept-encoding", "" ) ) )
+      RETURN .F.
+   ENDIF
+   IF ValType( nSize ) == "N"
+      nMax := UConfig( "server", "gzip_max_bytes", 1048576 )
+      IF nSize > nMax ; RETURN .F. ; ENDIF
+   ENDIF
+RETURN .T.
 
 STATIC FUNCTION _HixFileETag( cPath )
 
@@ -1546,11 +1593,15 @@ STATIC FUNCTION _HixIsSafePath( cPhysical, cRoot, lAllowLinks )
       cRoot += hb_ps()
    ENDIF
 
-   // Sólo aplica dentro del sandbox: fuera del root no hay nada que proteger
-   // aquí (la ACL previa ya habrá decidido). Comparación case-insensitive por
-   // Windows.
+   // [E19] fail-closed: si el path fisico cae fuera del sandbox del root,
+   // rechazar. Antes retornabamos .T. (fail-open) delegando la validacion
+   // de root al caller; cualquier call-site que olvidara el check previo
+   // habilitaba lectura de ficheros fuera de www/. Esta primitiva no
+   // vale un "no se" ante un escape de sandbox — mejor denegar y que un
+   // caller legitimo con otro contrato lo desactive explicitamente.
+   // Comparacion case-insensitive por Windows.
    IF Lower( Left( cPhysical, Len( cRoot ) ) ) != Lower( cRoot )
-      RETURN .T.
+      RETURN .F.
    ENDIF
 
    // Empezar en el root y recorrer componentes hasta llegar a cPhysical.

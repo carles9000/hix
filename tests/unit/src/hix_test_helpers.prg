@@ -32,8 +32,12 @@ CLASS TMockReq
    DATA cIP             INIT "127.0.0.1"
    DATA hQueryCache     INIT NIL
    DATA hCookieCache    INIT NIL
+   DATA oEchoMutex      INIT NIL   // [D18]
 
    METHOD New( cMethod, cPath, cQuery )
+   METHOD EchoAppend( cData )      INLINE ( ::cEchoBuffer += cData, Self )
+   METHOD EchoTakeAndClear()
+   METHOD EchoReset()              INLINE ( ::cEchoBuffer := "", Self )
    METHOD Header( cKey, xDef )
    METHOD QueryParam( cKey, xDef )
    METHOD QueryParamsAll()
@@ -61,6 +65,12 @@ METHOD New( cMethod, cPath, cQuery ) CLASS TMockReq
    ::cPath   := hb_defaultValue( cPath,   "/" )
    ::cQuery  := hb_defaultValue( cQuery,  "" )
 RETURN Self
+
+// [D18] single-thread fallback — los tests de helpers no son concurrentes
+METHOD EchoTakeAndClear() CLASS TMockReq
+   LOCAL cOut := ::cEchoBuffer
+   ::cEchoBuffer := ""
+RETURN cOut
 
 METHOD Header( cKey, xDef ) CLASS TMockReq
    hb_default( @xDef, "" )

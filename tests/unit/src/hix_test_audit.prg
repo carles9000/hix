@@ -1637,7 +1637,7 @@ RETURN hCtx
 
 STATIC PROCEDURE _AudA0116_RandomDefaults( hCtx )
 
-   LOCAL hDef, cJwt1, cJwt2, cOldJwt
+   LOCAL hDef, cJwt1, cJwt2, cOldJwt, cTmpFile
 
    hDef := HIX_ConfigAppDefaults()
 
@@ -1647,16 +1647,21 @@ STATIC PROCEDURE _AudA0116_RandomDefaults( hCtx )
       "A1.16/Fix 5: defaults no incluyen seccion keys (no se persiste en config.json)", ;
       "no-keys-section", iif( hb_HHasKey( hDef, "keys" ), "LEAKED-TO-DISK", "ok" ) )
 
-   // Las claves ahora las genera HIX_KeysLoadFromAppConfig() en memoria,
-   // y cada ejecucion produce valores distintos (regresion A1.16).
-   cOldJwt := HIX_KeyGet( "jwt", "" )
+   // [A11] En v2.5.6 las claves generadas persisten en .hix-keys.json.
+   // Para verificar la regeneracion aisladamente hay que apuntar el
+   // store a un fichero temporal y borrarlo entre run y run.
+   cOldJwt  := HIX_KeyGet( "jwt", "" )
+   cTmpFile := hb_DirTemp() + "hix_a0116_keys_" + hb_NToS( hb_MilliSeconds() ) + ".json"
+   HIX_KeysFileForTest( cTmpFile )
 
    HIX_KeysReset()
    HIX_ConfigAppSet( "keys", NIL )
+   IF File( cTmpFile ) ; FErase( cTmpFile ) ; ENDIF
    HIX_KeysLoadFromAppConfig()
    cJwt1 := HIX_KeyGet( "jwt", "" )
 
    HIX_KeysReset()
+   IF File( cTmpFile ) ; FErase( cTmpFile ) ; ENDIF
    HIX_KeysLoadFromAppConfig()
    cJwt2 := HIX_KeyGet( "jwt", "" )
 
@@ -1673,6 +1678,8 @@ STATIC PROCEDURE _AudA0116_RandomDefaults( hCtx )
 
    // Restore
    HIX_KeysReset()
+   IF File( cTmpFile ) ; FErase( cTmpFile ) ; ENDIF
+   HIX_KeysFileForTest( "" )
    IF ! Empty( cOldJwt ) ; HIX_KeySet( "jwt", cOldJwt ) ; ENDIF
 
 RETURN
@@ -5580,17 +5587,24 @@ STATIC PROCEDURE _AudA04013_HttpNoSecure( hCtx )
       iif( "Secure" $ cCookie, "tiene Secure", "sin Secure" ) )
 RETURN
 
-// TC2: HTTPS — debe incluir Secure
+// TC2: HTTPS — debe incluir Secure.
+// [A14] Secure es por estado del servidor, no per-request. Activamos el
+// override de test para simular que el server escucha TLS.
 STATIC PROCEDURE _AudA04013_HttpsSecure( hCtx )
    LOCAL oReq, cCookie
    oReq := TMockRequest():New( "/", "GET" )
-   oReq:cProtoScheme := "https"   // simula conexion TLS
-   HIX_SetCookie( oReq, "sess", "abc123", 3600 )
-   cCookie := hb_HGetDef( oReq:hExtraHeaders, "Set-Cookie", "" )
-   HixTU_Check( hCtx, ;
-      "; Secure" $ cCookie .AND. "sess=abc123" $ cCookie, ;
-      "A4.13: HTTPS — incluye flag Secure", "; Secure presente", ;
-      iif( "; Secure" $ cCookie, "; Secure presente", "sin Secure" ) )
+   oReq:cProtoScheme := "https"
+   HIX_IsHttpsServerForTest( .T. )
+   TRY
+      HIX_SetCookie( oReq, "sess", "abc123", 3600 )
+      cCookie := hb_HGetDef( oReq:hExtraHeaders, "Set-Cookie", "" )
+      HixTU_Check( hCtx, ;
+         "; Secure" $ cCookie .AND. "sess=abc123" $ cCookie, ;
+         "A4.13: HTTPS — incluye flag Secure", "; Secure presente", ;
+         iif( "; Secure" $ cCookie, "; Secure presente", "sin Secure" ) )
+   FINALLY
+      HIX_IsHttpsServerForTest( NIL )
+   END
 RETURN
 
 // TC3: HTTPS + expirar (nMaxAge=-1) — Secure debe seguir presente
@@ -5598,12 +5612,17 @@ STATIC PROCEDURE _AudA04013_HttpsExpire( hCtx )
    LOCAL oReq, cCookie
    oReq := TMockRequest():New( "/", "GET" )
    oReq:cProtoScheme := "https"
-   HIX_SetCookie( oReq, "sess", "", -1 )
-   cCookie := hb_HGetDef( oReq:hExtraHeaders, "Set-Cookie", "" )
-   HixTU_Check( hCtx, ;
-      "; Secure" $ cCookie .AND. "Max-Age=0" $ cCookie, ;
-      "A4.13: HTTPS expire — Secure + Max-Age=0", "; Secure + Max-Age=0", ;
-      iif( "; Secure" $ cCookie .AND. "Max-Age=0" $ cCookie, "; Secure + Max-Age=0", cCookie ) )
+   HIX_IsHttpsServerForTest( .T. )
+   TRY
+      HIX_SetCookie( oReq, "sess", "", -1 )
+      cCookie := hb_HGetDef( oReq:hExtraHeaders, "Set-Cookie", "" )
+      HixTU_Check( hCtx, ;
+         "; Secure" $ cCookie .AND. "Max-Age=0" $ cCookie, ;
+         "A4.13: HTTPS expire — Secure + Max-Age=0", "; Secure + Max-Age=0", ;
+         iif( "; Secure" $ cCookie .AND. "Max-Age=0" $ cCookie, "; Secure + Max-Age=0", cCookie ) )
+   FINALLY
+      HIX_IsHttpsServerForTest( NIL )
+   END
 RETURN
 
 // ---------------------------------------------------------------

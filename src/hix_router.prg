@@ -29,6 +29,25 @@ STATIC s_cRouteSource := ""   // origen actual (para bootlog): fichero JSON, "sy
 STATIC s_hActionRegistry := NIL
 STATIC s_mtxActions      := NIL
 
+// [C8] middleware global — corre ANTES del MW de ruta y tambien en
+// las ramas 404/405 del dispatcher. Cada entrada: { "func" => xMw,
+// "name" => cName } donde xMw puede ser string (nombre de funcion)
+// o codeblock. Registro con HIX_RouteUseGlobal / oSrv:Use().
+STATIC s_aGlobalMw   := NIL
+STATIC s_mtxGlobalMw := NIL
+
+// [E6] route group buffer — captura rutas añadidas dentro de HIX_RouteGroup
+// para aplicar prefijo/mw/scope y hacer merge atomico en s_hRoutes.
+// THREAD STATIC: grupos concurrentes de hilos distintos no colisionan.
+THREAD STATIC t_lInGroup   := .F.
+THREAD STATIC t_aGroupBuf  := NIL
+
+// [E20] CORS origin para /hix-ping. Antes: hardcoded "*" permitia a
+// cualquier origen hacer preflight+GET y aprender la version/hora del
+// server. Default "" = sin headers CORS (same-origin only). Admin puede
+// opt-in via HIX_PingAllowOriginSet con origen concreto o "*" si lo necesita.
+STATIC s_cPingOrigin := ""
+
 // Audit A2.06 — mutex eager al arranque del proceso via INIT PROCEDURE.
 // Sin esto, la creacion lazy de s_oRouteDisp en 2 call sites tiene race:
 // dos threads podian construir dos THixDispatcher divergentes (2 caches
@@ -74,6 +93,13 @@ FUNCTION HIX_RoutesLoad()
       s_mtxActions      := hb_mutexCreate()
    ENDIF
 
+   // [C8] globales — array vacio y mutex. HIX_RouteGlobalMwReset no los
+   // destruye, solo vacia; por eso aqui solo creamos si estan a NIL.
+   IF s_aGlobalMw == NIL
+      s_aGlobalMw   := {}
+      s_mtxGlobalMw := hb_mutexCreate()
+   ENDIF
+
    // ping: público (health checks de balanceadores + herramientas de carga
    // cross-origin). Manda CORS wildcard y responde a OPTIONS/preflight.
    HIX_RouteAdd( "hix.slow",        '/hix-slow',        {| oReq | ( hb_idleSleep( 3 ), oReq:Respond( { "status" => "ok", "time" => time() } ) ) }, "GET" )
@@ -85,22 +111,26 @@ FUNCTION HIX_RoutesLoad()
       // endpoints admin: protegidos en prod por HIX_AdminCheck()
       HIX_RouteAdd( "hix.status",      HIX_PATH_STATUS,      {| oReq | iif( HIX_AdminCheck( oReq ), oReq:Respond( HIX_MetricsJson(), 200, "json" ), NIL ) },               "GET" )
       HIX_RouteAdd( "hix.info",        HIX_PATH_INFO,        {| oReq | iif( HIX_AdminCheck( oReq ), oReq:Respond( HIX_InfoHash(), 200, "json" ), NIL ) },                  "GET" )
-      HIX_RouteAdd( "hix.bench_start", HIX_PATH_BENCH_START, {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysBenchStart( oReq ), NIL ) },                                  "GET" )
-      HIX_RouteAdd( "hix.bench_stop",  HIX_PATH_BENCH_STOP,  {| oReq | iif( HIX_AdminCheck( oReq ), oReq:Respond( '{"bench":"stop","metrics":' + HIX_MetricsJson() + '}', "json" ), NIL ) }, "GET" )
-      HIX_RouteAdd( "hix.stop",        HIX_PATH_STOP,        {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysStop( oReq ), NIL ) },                                        "GET" )
-      HIX_RouteAdd( "hix.trace",       HIX_PATH_TRACE,       {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysTrace( oReq ), NIL ) },                                       "GET,POST" )
-      HIX_RouteAdd( "hix.cache_clear", HIX_PATH_CACHE_CLEAR, {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysCacheClear( oReq ), NIL ) },                                  "GET" )
+      // [E1] endpoints mutantes requieren same-origin (Origin/Referer == Host).
+      // Un <img src="/hix-stop"> cross-origin ahora recibe 403, no para el server.
+      HIX_RouteAdd( "hix.bench_start", HIX_PATH_BENCH_START, {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysBenchStart( oReq ), NIL ) },                                  "GET,POST" )
+      HIX_RouteAdd( "hix.bench_stop",  HIX_PATH_BENCH_STOP,  {| oReq | iif( HIX_AdminMutateCheck( oReq ), oReq:Respond( '{"bench":"stop","metrics":' + HIX_MetricsJson() + '}', "json" ), NIL ) }, "GET,POST" )
+      HIX_RouteAdd( "hix.stop",        HIX_PATH_STOP,        {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysStop( oReq ), NIL ) },                                        "GET,POST" )
+      // [E17] mutaciones de trace (query `mod=X&on=0/1`) requieren same-origin
+      HIX_RouteAdd( "hix.trace",       HIX_PATH_TRACE,       {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysTrace( oReq ), NIL ) },                              "GET,POST" )
+      HIX_RouteAdd( "hix.cache_clear", HIX_PATH_CACHE_CLEAR, {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysCacheClear( oReq ), NIL ) },                                  "GET,POST" )
       HIX_RouteAdd( "hix.monitor",     HIX_PATH_MONITOR,     {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysServeFile( oReq, "html\monitor.html", "html" ), NIL ) },      "GET" )
       HIX_RouteAdd( "hix.index",          HIX_PATH_INDEX,          {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysIndex( oReq ), NIL ) }, "GET" )
       // auth admin: públicas
       HIX_RouteAdd( "hix.login",          HIX_PATH_LOGIN,          {| oReq | _HixRouteLogin( oReq ) },  "GET,POST" )
-      HIX_RouteAdd( "hix.logout",         HIX_PATH_LOGOUT,         {| oReq | HIX_AdminLogout( oReq ) }, "GET" )
+      HIX_RouteAdd( "hix.logout",         HIX_PATH_LOGOUT,         {| oReq | iif( HIX_AdminOriginOk( oReq:Header( "origin","" ), oReq:Header( "referer","" ), oReq:Header( "host","" ), oReq:Scheme() ), HIX_AdminLogout( oReq ), oReq:Respond( '{"error":"cross-origin admin request rejected"}', 403, "json" ) ) }, "GET,POST" )
       HIX_RouteAdd( "hix.setup",          HIX_PATH_SETUP,          {| oReq | _HixRouteSetup( oReq ) },  "GET,POST" )
       HIX_RouteAdd( "hix.setup.api",      HIX_PATH_SETUP_API,      {| oReq | HIX_AdminSetupApi( oReq ) }, "POST" )
       // route management API
-      HIX_RouteAdd( "hix.routes.add",     HIX_PATH_ROUTES_ADD,     {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysRouteAdd( oReq ),       NIL ) }, "POST" )
-      HIX_RouteAdd( "hix.routes.delete",  HIX_PATH_ROUTES_DELETE,  {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysRouteDelete( oReq ),    NIL ) }, "POST" )
-      HIX_RouteAdd( "hix.routes.reload",  HIX_PATH_ROUTES_RELOAD,  {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysRouteReload( oReq ),    NIL ) }, "GET"  )
+      // [E18] routes API: same-origin obligatorio + action path validado
+      HIX_RouteAdd( "hix.routes.add",     HIX_PATH_ROUTES_ADD,     {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysRouteAdd( oReq ),       NIL ) }, "POST" )
+      HIX_RouteAdd( "hix.routes.delete",  HIX_PATH_ROUTES_DELETE,  {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysRouteDelete( oReq ),    NIL ) }, "POST" )
+      HIX_RouteAdd( "hix.routes.reload",  HIX_PATH_ROUTES_RELOAD,  {| oReq | iif( HIX_AdminMutateCheck( oReq ), _HixSysRouteReload( oReq ),    NIL ) }, "GET,POST"  )
       HIX_RouteAdd( "hix.routes.list",    HIX_PATH_ROUTES_LIST,    {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysRouteList( oReq, .F. ), NIL ) }, "GET" )
       HIX_RouteAdd( "hix.routes.listall", HIX_PATH_ROUTES_LISTALL, {| oReq | iif( HIX_AdminCheck( oReq ), _HixSysRouteList( oReq, .T. ), NIL ) }, "GET" )
 
@@ -114,6 +144,84 @@ RETURN NIL
 // Usado por THixServer para decidir si encola o despacha directamente.
 FUNCTION HIX_RoutesIsInit()
 RETURN s_hRoutes != NIL
+
+// ============================================================
+// [C8] HIX_RouteUseGlobal — registra un middleware global que
+// corre antes del MW de ruta y tambien en las ramas 404/405.
+// xMw: string (nombre de funcion) o codeblock {|oCtx| .T./.F.}.
+// cName: etiqueta para logs (opcional).
+// Idempotente por (ValType+ToString): no registra el mismo string dos veces.
+// ============================================================
+FUNCTION HIX_RouteUseGlobal( xMw, cName )
+
+   LOCAL hEntry, hExisting, lDup
+
+   hb_default( @cName, "" )
+
+   IF ValType( xMw ) != "C" .AND. ValType( xMw ) != "B"
+      lw( "HIX_RouteUseGlobal: xMw debe ser string o codeblock" )
+      RETURN .F.
+   ENDIF
+
+   IF ValType( xMw ) == "C" .AND. Empty( xMw )
+      RETURN .F.
+   ENDIF
+
+   IF s_aGlobalMw == NIL
+      s_aGlobalMw   := {}
+      s_mtxGlobalMw := hb_mutexCreate()
+   ENDIF
+
+   hEntry := { "func" => xMw, ;
+               "name" => iif( Empty( cName ) .AND. ValType( xMw ) == "C", xMw, cName ) }
+
+   hb_mutexLock( s_mtxGlobalMw )
+
+   lDup := .F.
+   IF ValType( xMw ) == "C"
+      FOR EACH hExisting IN s_aGlobalMw
+         IF ValType( hExisting[ "func" ] ) == "C" .AND. Upper( hExisting[ "func" ] ) == Upper( xMw )
+            lDup := .T.
+            EXIT
+         ENDIF
+      NEXT
+   ENDIF
+
+   IF ! lDup
+      AAdd( s_aGlobalMw, hEntry )
+   ENDIF
+
+   hb_mutexUnlock( s_mtxGlobalMw )
+
+RETURN ! lDup
+
+// Snapshot/reset — para tests y para que HIX_RoutesSnapshot pueda
+// incluir los globales en la fotografia.
+FUNCTION HIX_RouteGlobalMwList()
+
+   LOCAL aCopy
+
+   IF s_aGlobalMw == NIL
+      RETURN {}
+   ENDIF
+
+   hb_mutexLock( s_mtxGlobalMw )
+   aCopy := AClone( s_aGlobalMw )
+   hb_mutexUnlock( s_mtxGlobalMw )
+
+RETURN aCopy
+
+FUNCTION HIX_RouteGlobalMwReset()
+
+   IF s_mtxGlobalMw == NIL
+      RETURN NIL
+   ENDIF
+
+   hb_mutexLock( s_mtxGlobalMw )
+   s_aGlobalMw := {}
+   hb_mutexUnlock( s_mtxGlobalMw )
+
+RETURN NIL
 
 // ============================================================
 // HIX_LoadRoutes — carga/recarga rutas desde <root>/routes/*.json
@@ -367,6 +475,26 @@ FUNCTION HIX_RouteAdd( cName, cPattern, bAction, cMethod, cMw, cScope, uCargo, l
 
    ENDIF
 
+   // [E6] Si estamos dentro de HIX_RouteGroup, bufferear la ruta en vez de
+   // publicarla en s_hRoutes. El grupo aplicara prefijo/scope/mw y hara
+   // merge atomico al salir — sin ventana de "ruta visible sin prefijo".
+   IF t_lInGroup
+
+      AAdd( t_aGroupBuf, { ;
+         "name"     => cName,    ;
+         "pattern"  => cPattern, ;
+         "action"   => bAction,  ;
+         "method"   => cMethod,  ;
+         "mw"       => cMw,      ;
+         "scope"    => cScope,   ;
+         "cargo"    => uCargo,   ;
+         "replace"  => lReplace, ;
+         "stream"   => lStream   ;
+      } )
+      RETURN .T.
+
+   ENDIF
+
    cMethod := Upper( cMethod )
 
    // Normalizar método y añadir OPTIONS para CORS preflight
@@ -464,11 +592,22 @@ RETURN .T.
 // ============================================================
 FUNCTION HIX_RoutesSnapshot()
 
-   LOCAL hSnap
+   LOCAL hSnap, aGlobals
 
    hb_mutexLock( s_mtxRoutes )
    hSnap := { "routes" => hb_HClone( s_hRoutes ), "order" => AClone( s_aRouteOrder ) }
    hb_mutexUnlock( s_mtxRoutes )
+
+   // [C8] incluir globales para idempotencia del test
+   aGlobals := {}
+   IF s_mtxGlobalMw != NIL
+      hb_mutexLock( s_mtxGlobalMw )
+      IF s_aGlobalMw != NIL
+         aGlobals := AClone( s_aGlobalMw )
+      ENDIF
+      hb_mutexUnlock( s_mtxGlobalMw )
+   ENDIF
+   hSnap[ "globals" ] := aGlobals
 
 RETURN hSnap
 
@@ -478,6 +617,13 @@ FUNCTION HIX_RoutesRestore( hSnap )
    s_hRoutes    := hSnap[ "routes" ]
    s_aRouteOrder := hSnap[ "order" ]
    hb_mutexUnlock( s_mtxRoutes )
+
+   // [C8] restaurar globales si venian en el snapshot
+   IF hb_HHasKey( hSnap, "globals" ) .AND. s_mtxGlobalMw != NIL
+      hb_mutexLock( s_mtxGlobalMw )
+      s_aGlobalMw := AClone( hSnap[ "globals" ] )
+      hb_mutexUnlock( s_mtxGlobalMw )
+   ENDIF
 
 RETURN NIL
 
@@ -551,62 +697,68 @@ RETURN aResult
 // ============================================================
 FUNCTION HIX_RouteGroup( cPrefix, cMw, cScope, bBlock, oServer )
 
-   LOCAL hOldRoutes, cName, hRoute, cNewPattern
-   LOCAL aAdded := {}
+   LOCAL aBuf, hEntry, i, cPattern, cEffectiveMw, cEffectiveScope
+   LOCAL lWasInGroup := t_lInGroup
+   LOCAL aOldBuf     := t_aGroupBuf
 
    hb_default( @cPrefix, "" )
    hb_default( @cMw,     "" )
    hb_default( @cScope,  "" )
 
-   // Snapshot antes del bloque para detectar rutas nuevas
-   hb_mutexLock( s_mtxRoutes )
-   hOldRoutes := hb_HClone( s_hRoutes )
-   hb_mutexUnlock( s_mtxRoutes )
+   // [E6] Activar buffer thread-local. Soporta grupos anidados: al salir
+   // restauramos el buffer anterior (si lo habia).
+   t_lInGroup  := .T.
+   t_aGroupBuf := {}
 
-   Eval( bBlock, oServer )
+   TRY
+      Eval( bBlock, oServer )
+   FINALLY
+      aBuf        := t_aGroupBuf
+      t_lInGroup  := lWasInGroup
+      t_aGroupBuf := aOldBuf
+   END
 
-   // Post-procesar rutas añadidas por el bloque
-   hb_mutexLock( s_mtxRoutes )
+   // Si estamos dentro de otro grupo (anidado), empujar las rutas al
+   // buffer del grupo exterior aplicando SOLO nuestros propios defaults.
+   // El grupo exterior aplicara su prefijo/mw cuando el stack termine.
+   IF lWasInGroup
 
-   FOR EACH cName IN hb_HKeys( s_hRoutes )
+      FOR i := 1 TO Len( aBuf )
 
-      IF ! hb_HHasKey( hOldRoutes, cName )
-
-         hRoute := s_hRoutes[ cName ]
-
-         // Aplicar prefijo
-
+         hEntry := aBuf[ i ]
          IF ! Empty( cPrefix )
-
-            cNewPattern := cPrefix + hRoute[ "pattern" ]
-            hRoute[ "pattern" ] := cNewPattern
-            hRoute[ "regexp" ]  := hb_regexComp( "^" + _HixPatternToRegexp( cNewPattern, @hRoute[ "varnames" ] ) + "$" )
-
+            hEntry[ "pattern" ] := cPrefix + hEntry[ "pattern" ]
          ENDIF
-
-         // Aplicar scope por defecto
-
-         IF Empty( hRoute[ "scope" ] ) .AND. ! Empty( cScope )
-
-            hRoute[ "scope" ] := cScope
-
+         IF Empty( hEntry[ "scope" ] ) .AND. ! Empty( cScope )
+            hEntry[ "scope" ] := cScope
          ENDIF
-
-         // Aplicar middleware por defecto si la ruta no tiene
-
-         IF Empty( hRoute[ "middleware" ] ) .AND. ! Empty( cMw )
-
-            hRoute[ "middleware" ] := cMw
-
+         IF Empty( hEntry[ "mw" ] ) .AND. ! Empty( cMw )
+            hEntry[ "mw" ] := cMw
          ENDIF
+         AAdd( t_aGroupBuf, hEntry )
 
-         s_hRoutes[ cName ] := hRoute
+      NEXT
+      RETURN NIL
 
-      ENDIF
+   ENDIF
+
+   // [E6] Grupo raiz: aplicar defaults + delegar a HIX_RouteAdd ya con la
+   // ruta definitiva. HIX_RouteAdd ve t_lInGroup = .F. y hace el camino
+   // normal (compila regex, lock, store, log, bootlog).
+   FOR i := 1 TO Len( aBuf )
+
+      hEntry := aBuf[ i ]
+
+      cPattern := iif( Empty( cPrefix ), hEntry[ "pattern" ], cPrefix + hEntry[ "pattern" ] )
+
+      cEffectiveScope := iif( Empty( hEntry[ "scope" ] ), cScope, hEntry[ "scope" ] )
+      cEffectiveMw    := iif( Empty( hEntry[ "mw" ] ),    cMw,    hEntry[ "mw" ] )
+
+      HIX_RouteAdd( hEntry[ "name" ], cPattern, hEntry[ "action" ], ;
+         hEntry[ "method" ], cEffectiveMw, cEffectiveScope, ;
+         hEntry[ "cargo" ], hEntry[ "replace" ], hEntry[ "stream" ] )
 
    NEXT
-
-   hb_mutexUnlock( s_mtxRoutes )
 
 RETURN NIL
 
@@ -643,6 +795,11 @@ FUNCTION HIX_RouteDispatch( oReq )
    LOCAL hRoutes, aOrder, cName, hRoute, aMatches, hParams, oCtx
    LOCAL lPathFound := .F., cAllowedMethods := ""
    LOCAL cMatchPath
+
+   // [C9] limpiar usuario autenticado del THREAD STATIC antes de procesar.
+   // Sin esto el worker reciclado arrastraria el user de la peticion previa
+   // y UCurrentUser() devolveria ese user en una peticion anonima posterior.
+   HIX_MwAuthResetThread()
 
    // [A3.1.7] normalizar path antes del match — elimina divergencia con dispatcher
    oReq:cPath := HIX_PathNormalize( oReq:cPath )
@@ -697,16 +854,28 @@ FUNCTION HIX_RouteDispatch( oReq )
 
    // 404 o 405
 
+   // [C8] 404/405 tambien deben pasar por los middlewares globales. Si uno
+   // corta la cadena (rate-limit, sec-headers, maintenance...), devolvemos
+   // directamente sin invocar el handler de error.
+   HIX_SetRequest( oReq )
+   oCtx := THixContext():New( oReq, "", "" )
+   HIX_SetContext( oCtx )
+   oReq:hData[ "_ctx" ] := oCtx
+
+   IF ! _HixRunGlobals( oCtx )
+      IF ! oCtx:lHandled
+         HIX_HttpError( oReq, 403 )
+      ELSEIF ! oReq:lResponded .AND. ! Empty( oReq:cEchoBuffer )
+         oReq:Respond( oReq:cEchoBuffer, oReq:nResponseStatus, oReq:cResponseMime )
+         HIX_EchoClear()
+      ENDIF
+      RETURN .T.
+   ENDIF
+
    IF lPathFound
 
       IF hb_HHasKey( s_hHandlers, "405" )
 
-         // [A3.1.2] crear contexto mínimo para que USession/UJwt/U* funcionen
-         // desde el handler de error igual que en rutas normales.
-         HIX_SetRequest( oReq )
-         oCtx := THixContext():New( oReq, "", "" )
-         HIX_SetContext( oCtx )
-         oReq:hData[ "_ctx" ] := oCtx
          Eval( s_hHandlers[ "405" ], oReq, cAllowedMethods )
          IF ! oReq:lResponded .AND. ! Empty( oReq:cEchoBuffer )
             oReq:Respond( oReq:cEchoBuffer, oReq:nResponseStatus, oReq:cResponseMime )
@@ -727,17 +896,10 @@ FUNCTION HIX_RouteDispatch( oReq )
             ! hb_FileExists( UConfig( "paths", "root", "www" ) + hb_ps() + ;
                              UConfig( "app", "default_page", "index.html" ) ) )
 
-         HIX_SetRequest( oReq )
          oReq:Respond( HIX_HelloPage(), 200, "html" )
 
       ELSEIF hb_HHasKey( s_hHandlers, "404" )
 
-         // [A3.1.2] crear contexto mínimo para que USession/UJwt/U* funcionen
-         // desde el handler de error igual que en rutas normales.
-         HIX_SetRequest( oReq )
-         oCtx := THixContext():New( oReq, "", "" )
-         HIX_SetContext( oCtx )
-         oReq:hData[ "_ctx" ] := oCtx
          Eval( s_hHandlers[ "404" ], oReq )
          IF ! oReq:lResponded .AND. ! Empty( oReq:cEchoBuffer )
             oReq:Respond( oReq:cEchoBuffer, oReq:nResponseStatus, oReq:cResponseMime )
@@ -812,7 +974,7 @@ FUNCTION URoute( cName, ... )
 
       ENDDO
 
-      cUrl := Left( cUrl, nPos - 1 ) + UStr( aArgs[ i ] ) + SubStr( cUrl, nEnd + 1 )
+      cUrl := Left( cUrl, nPos - 1 ) + HIX_UrlEncode( UStr( aArgs[ i ] ) ) + SubStr( cUrl, nEnd + 1 )
 
    NEXT
 
@@ -920,7 +1082,15 @@ STATIC FUNCTION _HixPatternToRegexp( cPattern, aVarNames )
             cResult += c
          CASE c == "*"
             cResult += ".*"
-         CASE c == "."
+         // [E9] escapar TODOS los metacaracteres regex fuera de grupos.
+         // Antes solo `.` iba escapado — un patron "/items+" dejaba `+`
+         // como quantifier del regex engine ("una o mas 's'"), lo que
+         // permitia a un atacante forzar matches ambiguos o hacer DoS
+         // con backtracking catastrofico via `?`, `|`, `{,}`.
+         // Dentro de () seguimos respetando el regex del usuario.
+         CASE c == "." .OR. c == "+" .OR. c == "?" .OR. c == "{" .OR. ;
+              c == "}" .OR. c == "[" .OR. c == "]" .OR. c == "|" .OR. ;
+              c == "^" .OR. c == "$" .OR. c == Chr( 92 )
             cResult += Chr( 92 ) + c
          OTHERWISE
             cResult += c
@@ -985,6 +1155,32 @@ STATIC FUNCTION _HixBuildParams( aVarNames, aMatches )
 
 RETURN hParams
 
+// [C8] Ejecuta los middlewares globales registrados via HIX_RouteUseGlobal.
+// Devuelve .F. si alguno corta la cadena. El flush/response lo hace el caller.
+STATIC FUNCTION _HixRunGlobals( oCtx )
+
+   LOCAL aSnap, hEntry, oMw
+
+   IF s_aGlobalMw == NIL .OR. Len( s_aGlobalMw ) == 0
+      RETURN .T.
+   ENDIF
+
+   hb_mutexLock( s_mtxGlobalMw )
+   aSnap := AClone( s_aGlobalMw )
+   hb_mutexUnlock( s_mtxGlobalMw )
+
+   FOR EACH hEntry IN aSnap
+
+      oMw := UMiddleware():New( hEntry[ "func" ], hEntry[ "name" ] )
+
+      IF ! oMw:Run( oCtx )
+         RETURN .F.
+      ENDIF
+
+   NEXT
+
+RETURN .T.
+
 // Calls the middleware function for the route. Returns .F. if it cuts the chain.
 // If MW returned .F. and did not respond: dispatch cOnFail route or send 403.
 STATIC FUNCTION _HixRunMiddleware( cMw, cScope, oReq )
@@ -995,6 +1191,22 @@ STATIC FUNCTION _HixRunMiddleware( cMw, cScope, oReq )
    HIX_SetContext( oCtx )
    HIX_SetRequest( oReq )
    oReq:hData[ "_ctx" ] := oCtx
+
+   // [C8] globales siempre primero — aunque la ruta no declare MW propio.
+   IF ! _HixRunGlobals( oCtx )
+      lOk := .F.
+      IF ! oCtx:lHandled
+         IF ! Empty( oCtx:cOnFail )
+            _HixDispatchOnFail( oReq, oCtx:cOnFail )
+         ELSE
+            HIX_HttpError( oReq, 403 )
+         ENDIF
+      ELSEIF ! oReq:lResponded .AND. ! Empty( oReq:cEchoBuffer )
+         oReq:Respond( oReq:cEchoBuffer, oReq:nResponseStatus, oReq:cResponseMime )
+         HIX_EchoClear()
+      ENDIF
+      RETURN lOk
+   ENDIF
 
    IF Empty( cMw )
 
@@ -1258,11 +1470,18 @@ RETURN NIL
 
 STATIC FUNCTION _HixSysTrace( oReq )
 
-   LOCAL cMod, lOn, hState, cKey, cJson, lFirst
+   LOCAL cMod, lOn, hState
 
    cMod := oReq:QueryParam( "mod" )
 
    IF ! Empty( cMod )
+
+      // [E17] cMod llega del query string; limitar longitud + rechazar
+      // null/control chars evita log-forging y claves raras en el hash.
+      IF ! HIX_TraceModuleSafe( cMod )
+         oReq:Respond( { "ok" => .F., "error" => "invalid module name" }, 400 )
+         RETURN NIL
+      ENDIF
 
       lOn := oReq:QueryParam( "on", "1" ) == "1"
 
@@ -1277,22 +1496,33 @@ STATIC FUNCTION _HixSysTrace( oReq )
    ENDIF
 
    hState := HIX_TraceGetAll()
-   cJson  := "{"
-   lFirst := .T.
 
-   FOR EACH cKey IN hb_HKeys( hState )
-
-      IF ! lFirst ; cJson += "," ; ENDIF
-
-      cJson += Chr( 34 ) + cKey + Chr( 34 ) + ":" + iif( hState[ cKey ], "true", "false" )
-      lFirst := .F.
-
-   NEXT
-
-   cJson += "}"
-   oReq:Respond( cJson, 200, "json" )
+   // [E17] antes el JSON se construia a mano concatenando — un modulo con
+   // '"' o '\' en el nombre rompia el JSON. hb_jsonEncode escapa bien.
+   oReq:Respond( hb_jsonEncode( hState ), 200, "json" )
 
 RETURN NIL
+
+// [E17] HIX_TraceModuleSafe — valida el query param `mod` del endpoint
+// /hix-trace. Admite identificadores razonables; rechaza null bytes,
+// control chars y strings > 64 bytes. Permite cualquier UTF-8 "printable"
+// para no romper el caso de uso de modulos de usuario documentado.
+FUNCTION HIX_TraceModuleSafe( cModule )
+
+   IF ValType( cModule ) != "C"
+      RETURN .F.
+   ENDIF
+   IF Empty( cModule ) .OR. Len( cModule ) > 64
+      RETURN .F.
+   ENDIF
+   IF Chr( 0 ) $ cModule
+      RETURN .F.
+   ENDIF
+   IF hb_regexHas( "[" + Chr( 1 ) + "-" + Chr( 31 ) + "]", cModule )
+      RETURN .F.
+   ENDIF
+
+RETURN .T.
 
 STATIC FUNCTION _HixSysServeFile( oReq, cRelPath, cMime )
 
@@ -1363,10 +1593,16 @@ RETURN nCount
 
 STATIC FUNCTION _HixRoutePing( oReq )
 
-   LOCAL hHeaders := { ;
-      "Access-Control-Allow-Origin"  => "*", ;
-      "Access-Control-Allow-Methods" => "GET,OPTIONS", ;
-      "Access-Control-Allow-Headers" => "Content-Type,Accept,Authorization" }
+   // [E20] CORS opt-in. Si el admin NO declara origen (default ""),
+   // no emitimos headers CORS — same-origin only. Antes era "*" hardcoded,
+   // un wildcard que daba a cualquier origen acceso al endpoint.
+   LOCAL hHeaders := { => }
+
+   IF ! Empty( s_cPingOrigin )
+      hHeaders[ "Access-Control-Allow-Origin"  ] := s_cPingOrigin
+      hHeaders[ "Access-Control-Allow-Methods" ] := "GET,OPTIONS"
+      hHeaders[ "Access-Control-Allow-Headers" ] := "Content-Type,Accept,Authorization"
+   ENDIF
 
    IF oReq:cMethod == "OPTIONS"
       oReq:Respond( "", 204, NIL, hHeaders )
@@ -1377,6 +1613,24 @@ STATIC FUNCTION _HixRoutePing( oReq )
    ENDIF
 
 RETURN NIL
+
+// ============================================================
+// [E20] HIX_PingAllowOriginSet / Get — configura el CORS Origin
+// del endpoint /hix-ping. Default "" = sin CORS (same-origin only).
+// Setear a un origen concreto ("https://ops.example.com") o a "*"
+// (opt-in explicito) para habilitar acceso cross-origin.
+// ============================================================
+FUNCTION HIX_PingAllowOriginSet( cOrigin )
+
+   IF cOrigin == NIL ; cOrigin := "" ; ENDIF
+   IF ValType( cOrigin ) != "C" ; RETURN .F. ; ENDIF
+
+   s_cPingOrigin := cOrigin
+
+RETURN .T.
+
+FUNCTION HIX_PingAllowOriginGet()
+RETURN s_cPingOrigin
 
 // ============================================================
 // Dispatchers GET/POST para rutas de auth admin
@@ -1467,6 +1721,55 @@ RETURN cOut
 // Handlers de la API de gestión de rutas
 // ============================================================
 
+// [E18] HIX_RouteActionSafe — predicate para validar el campo `action`
+// recibido por `hix-routes/add`. Función pura (sin oReq ni FS) para poder
+// testearla sin mocks. Admite:
+//   - string vacío                 (acción asignada en runtime)
+//   - identificador sin separadores (registered action, p.ej. "Ping")
+//   - path relativo `foo/bar.prg`   dentro del árbol www/
+//   - notación `method@class.prg`   (controller con clase)
+// Rechaza:
+//   - null bytes / control chars
+//   - path absoluto (leading `/`, `\`, `X:`)
+//   - segmentos `..` (leading, intermedio o trailing)
+FUNCTION HIX_RouteActionSafe( cAction )
+
+   LOCAL cNorm
+
+   IF ValType( cAction ) != "C"
+      RETURN .T.    // codeblock / NIL se validan en RouteAdd
+   ENDIF
+   IF Empty( cAction )
+      RETURN .T.    // string vacío: no es path
+   ENDIF
+   IF Chr( 0 ) $ cAction
+      RETURN .F.
+   ENDIF
+   IF hb_regexHas( "[" + Chr( 1 ) + "-" + Chr( 31 ) + "]", cAction )
+      RETURN .F.
+   ENDIF
+
+   cNorm := StrTran( cAction, "\", "/" )
+
+   IF Left( cNorm, 1 ) == "/"
+      RETURN .F.
+   ENDIF
+   IF Len( cNorm ) >= 2 .AND. SubStr( cNorm, 2, 1 ) == ":"
+      RETURN .F.
+   ENDIF
+
+   IF cNorm == ".." .OR. Left( cNorm, 3 ) == "../"
+      RETURN .F.
+   ENDIF
+   IF "/../" $ cNorm
+      RETURN .F.
+   ENDIF
+   IF Right( cNorm, 3 ) == "/.."
+      RETURN .F.
+   ENDIF
+
+RETURN .T.
+
 // POST /hix-routes/add — body JSON con definición de ruta.
 // Retorna {"ok":false} si la ruta ya existe (no sobreescribe).
 STATIC FUNCTION _HixSysRouteAdd( oReq )
@@ -1506,6 +1809,15 @@ STATIC FUNCTION _HixSysRouteAdd( oReq )
       oReq:Respond( { "ok" => .F., "error" => "reserved name — hix.* is for system routes", "name" => cName }, 400 )
       RETURN NIL
 
+   ENDIF
+
+   // [E18] action path validator — rechaza `..`, absolutes, drive letters,
+   // null/control bytes. Un admin autenticado que registre
+   // `{"action":"../../etc/passwd.prg"}` conseguía path traversal porque
+   // _HixEvalAction solo valida hb_FileExists sobre root + action.
+   IF ! HIX_RouteActionSafe( cAction )
+      oReq:Respond( { "ok" => .F., "error" => "invalid action path", "action" => cAction }, 400 )
+      RETURN NIL
    ENDIF
 
    // lReplace=.F. (default): retorna .F. si ya existe
@@ -1555,13 +1867,110 @@ RETURN NIL
 // (I/O + compilación de regexp), luego sustituye s_hRoutes en una sola
 // operación atómica bajo lock. Las peticiones concurrentes ven siempre
 // un mapa completo — nunca el estado intermedio "sin rutas de app".
+// ------------------------------------------------------------
+// [E7] HIX_RouteReloadParse( cRoutesDir ) — lee todos los *.json de
+// cRoutesDir y devuelve { "routes" => hNew, "errors" => aErr,
+// "loaded" => N }. Pura: no muta s_hRoutes. hNew solo contiene las
+// rutas de aplicacion (sin "hix." de sistema). Si algun fichero JSON
+// es invalido o no es un array, se registra en aErrors y NO se
+// incluye su contenido. El caller decide si hace swap.
+// Expuesta para test regression.
+// ------------------------------------------------------------
+FUNCTION HIX_RouteReloadParse( cRoutesDir )
+
+   LOCAL hNewRoutes := { => }
+   LOCAL aErrors    := {}
+   LOCAL nLoaded    := 0
+   LOCAL aFiles, aFile, cFile, cJson, xData, hRoute, aVarNames
+   LOCAL cName, cPattern, cMethod, cAction, cMw, cScope, lStream
+   LOCAL cRegexp, pCompiled, nScore, nConsumed
+
+   IF ! hb_vfDirExists( cRoutesDir )
+      RETURN { "routes" => hNewRoutes, "errors" => aErrors, "loaded" => 0 }
+   ENDIF
+
+   aFiles := hb_vfDirectory( cRoutesDir + hb_ps() + "*.json" )
+
+   FOR EACH aFile IN aFiles
+
+      cFile := cRoutesDir + hb_ps() + aFile[ 1 ]
+      cJson := hb_MemoRead( cFile )
+
+      IF Empty( cJson ) ; LOOP ; ENDIF
+
+      // [E7] JSON roto -> error explicito, no fallar silencioso.
+      xData     := NIL
+      nConsumed := hb_jsonDecode( cJson, @xData )
+      IF nConsumed == 0
+         AAdd( aErrors, { "file" => aFile[ 1 ], "reason" => "invalid JSON" } )
+         LOOP
+      ENDIF
+      IF ValType( xData ) != "A"
+         AAdd( aErrors, { "file" => aFile[ 1 ], "reason" => "root is not an array" } )
+         LOOP
+      ENDIF
+
+      FOR EACH hRoute IN xData
+
+         IF ValType( hRoute ) != "H" ; LOOP ; ENDIF
+         HB_HCaseMatch( hRoute, .F. )
+
+         cName    := hb_HGetDef( hRoute, "name",       "" )
+         cPattern := hb_HGetDef( hRoute, "url",        "" )
+         IF Empty( cPattern )
+            cPattern := hb_HGetDef( hRoute, "pattern", "" )
+         ENDIF
+         cAction  := hb_HGetDef( hRoute, "action",     "" )
+         cMethod  := Upper( hb_HGetDef( hRoute, "method",     "*" ) )
+         cMw      := hb_HGetDef( hRoute, "middleware", "" )
+         cScope   := hb_HGetDef( hRoute, "scope",      "" )
+         lStream  := hb_HGetDef( hRoute, "stream",     .F. )
+
+         IF Empty( cName ) .OR. Empty( cPattern ) ; LOOP ; ENDIF
+         IF Left( Lower( cName ), 4 ) == "hix."   ; LOOP ; ENDIF
+
+         IF cMethod == "*"
+            cMethod := "GET,POST,PUT,DELETE,OPTIONS"
+         ELSEIF ! "OPTIONS" $ cMethod
+            cMethod += ",OPTIONS"
+         ENDIF
+
+         IF Left( cPattern, 1 ) != "/" ; cPattern := "/" + cPattern ; ENDIF
+
+         cRegexp   := _HixPatternToRegexp( cPattern, @aVarNames )
+         pCompiled := hb_regexComp( "^" + cRegexp + "$" )
+         IF pCompiled == NIL ; LOOP ; ENDIF
+
+         nScore := _HixRouteScore( cPattern )
+
+         hNewRoutes[ cName ] := { ;
+            "pattern"    => cPattern,  ;
+            "regexp"     => pCompiled, ;
+            "action"     => cAction,   ;
+            "method"     => cMethod,   ;
+            "middleware" => cMw,       ;
+            "scope"      => cScope,    ;
+            "cargo"      => NIL,       ;
+            "stream"     => lStream,   ;
+            "varnames"   => aVarNames, ;
+            "score"      => nScore     ;
+            }
+
+         nLoaded++
+
+      NEXT
+
+   NEXT
+
+RETURN { "routes" => hNewRoutes, "errors" => aErrors, "loaded" => nLoaded }
+
+
 STATIC FUNCTION _HixSysRouteReload( oReq )
 
    LOCAL nLoaded := 0, nDeleted := 0
-   LOCAL cName, hNewRoutes, hRoute, aVarNames
-   LOCAL cRoutesDir, aFiles, aFile, cFile, cJson, xData
-   LOCAL cPattern, cMethod, cAction, cMw, cScope, lStream
-   LOCAL cRegexp, pCompiled, nScore
+   LOCAL cName, hNewRoutes, hParsed
+   LOCAL cRoutesDir
+   LOCAL aErrors := {}
 
    // --- Fase 1: construir nuevo mapa de rutas (sin lock, puede hacer I/O) ---
 
@@ -1577,75 +1986,28 @@ STATIC FUNCTION _HixSysRouteReload( oReq )
    NEXT
    hb_mutexUnlock( s_mtxRoutes )
 
-   // Cargar rutas de aplicacion desde JSON en hNewRoutes (sin lock)
+   // Cargar rutas de aplicacion desde JSON (sin lock) via helper puro.
    cRoutesDir := UConfig( "paths", "root", "www" ) + hb_ps() + "routes"
+   hParsed    := HIX_RouteReloadParse( cRoutesDir )
+   aErrors    := hParsed[ "errors" ]
+   nLoaded    := hParsed[ "loaded" ]
 
-   IF hb_vfDirExists( cRoutesDir )
+   FOR EACH cName IN hb_HKeys( hParsed[ "routes" ] )
+      hNewRoutes[ cName ] := hParsed[ "routes" ][ cName ]
+   NEXT
 
-      aFiles := hb_vfDirectory( cRoutesDir + hb_ps() + "*.json" )
+   // [E7] si cualquier JSON fallo, abortar SIN swap — el estado previo
+   // de las rutas se mantiene intacto. Devolvemos 400 con detalle para
+   // que el operador sepa que fichero esta roto.
+   IF Len( aErrors ) > 0
 
-      FOR EACH aFile IN aFiles
-
-         cFile := cRoutesDir + hb_ps() + aFile[ 1 ]
-         cJson := hb_MemoRead( cFile )
-
-         IF Empty( cJson ) ; LOOP ; ENDIF
-
-         xData := NIL
-         hb_jsonDecode( cJson, @xData )
-         IF ValType( xData ) != "A" ; LOOP ; ENDIF
-
-         FOR EACH hRoute IN xData
-
-            IF ValType( hRoute ) != "H" ; LOOP ; ENDIF
-            HB_HCaseMatch( hRoute, .F. )
-
-            cName    := hb_HGetDef( hRoute, "name",       "" )
-            cPattern := hb_HGetDef( hRoute, "url",        "" )
-            IF Empty( cPattern )
-               cPattern := hb_HGetDef( hRoute, "pattern", "" )
-            ENDIF
-            cAction  := hb_HGetDef( hRoute, "action",     "" )
-            cMethod  := Upper( hb_HGetDef( hRoute, "method",     "*" ) )
-            cMw      := hb_HGetDef( hRoute, "middleware", "" )
-            cScope   := hb_HGetDef( hRoute, "scope",      "" )
-            lStream  := hb_HGetDef( hRoute, "stream",     .F. )
-
-            IF Empty( cName ) .OR. Empty( cPattern ) ; LOOP ; ENDIF
-            IF Left( Lower( cName ), 4 ) == "hix."   ; LOOP ; ENDIF
-
-            IF cMethod == "*"
-               cMethod := "GET,POST,PUT,DELETE,OPTIONS"
-            ELSEIF ! "OPTIONS" $ cMethod
-               cMethod += ",OPTIONS"
-            ENDIF
-
-            IF Left( cPattern, 1 ) != "/" ; cPattern := "/" + cPattern ; ENDIF
-
-            cRegexp   := _HixPatternToRegexp( cPattern, @aVarNames )
-            pCompiled := hb_regexComp( "^" + cRegexp + "$" )
-            IF pCompiled == NIL ; LOOP ; ENDIF
-
-            nScore := _HixRouteScore( cPattern )
-
-            hNewRoutes[ cName ] := { ;
-               "pattern"    => cPattern,  ;
-               "regexp"     => pCompiled, ;
-               "action"     => cAction,   ;
-               "method"     => cMethod,   ;
-               "middleware" => cMw,       ;
-               "scope"      => cScope,    ;
-               "cargo"      => NIL,       ;
-               "stream"     => lStream,   ;
-               "varnames"   => aVarNames, ;
-               "score"      => nScore     ;
-               }
-
-            nLoaded++
-
-         NEXT
-
-      NEXT
+      lw( "ROUTES_RELOAD_ABORT: " + hb_NToS( Len( aErrors ) ) + " invalid files" )
+      oReq:Respond( { ;
+         "ok"     => .F.,           ;
+         "error"  => "invalid route files", ;
+         "errors" => aErrors        ;
+         }, 400 )
+      RETURN NIL
 
    ENDIF
 

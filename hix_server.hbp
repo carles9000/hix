@@ -49,6 +49,7 @@ src/hix_firewall.prg
 src/hix_proxy.prg
 src/hix_response.prg
 src/hix_password.prg
+src/hix_rand.prg
 
 # Pools & Workers
 src/hix_pool.prg

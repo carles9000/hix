@@ -116,6 +116,8 @@ FUNCTION HIX_InitLang()    // English is default value
    hLang[ 'ADMIN_ERR_PASSWORD_SHORT'     ] := "Password must be at least 6 characters"
    hLang[ 'ADMIN_ERR_PASSWORD_MISMATCH'  ] := "Passwords do not match"
    hLang[ 'ADMIN_ERR_ALREADY_CONFIGURED' ] := "Admin is already configured. Use /hix-login, or clear the admin section in hix.json to reset."
+   hLang[ 'ADMIN_ERR_LOCKED'             ] := "Too many failed attempts. Try again later."
+   hLang[ 'ADMIN_ERR_CSRF'                ] := "Security token missing or expired. Please try again."
 
    // ---- Boot log ----
    hLang[ 'BOOT_LOG_TITLE'            ] := "=== HIX Boot Log ==="
@@ -173,6 +175,8 @@ FUNCTION HIX_InitLang()    // English is default value
    hLang[ 'REQ_BODY_TOO_LARGE'        ] := "Body too large: {1}"
    hLang[ 'REQ_JSON_INVALID'          ] := "JsonBody: invalid JSON -- {1}"
    hLang[ 'REQ_BODY_TRUNCATED'        ] := "Request body truncated: read {1} of {2} bytes -- closing keep-alive"
+   hLang[ 'REQ_BODY_TRUNCATED_HTTP'   ] := "Request body truncated"
+   hLang[ 'REQ_HEADERS_TOOLARGE_HTTP' ] := "Request header fields too large"
    hLang[ 'REQ_TE_UNSUPPORTED'        ] := "Transfer-Encoding not supported"
    hLang[ 'REQ_DUP_CONTENT_LENGTH'    ] := "Duplicate Content-Length header rejected"
    hLang[ 'REQ_INVALID_CONTENT_LENGTH'] := "Invalid Content-Length value: {1}"
@@ -234,5 +238,6 @@ FUNCTION HIX_InitLang()    // English is default value
    hLang[ 'WDO_ERR_SQLITE_STEP'         ] := "SQLite3 Step: {1}"
    hLang[ 'WDO_ERR_SQLITE_BIND'         ] := "SQLite3 Bind: {1}"
    hLang[ 'WDO_ERR_SQLITE_TRANSACTION_ABORT' ] := "SQLite3 Transaction aborted: {1}"
+   hLang[ 'WDO_ERR_MULTI_STMT_FORBIDDEN' ] := "multi-statement SQL rejected: {1}"
 
 RETURN hLang

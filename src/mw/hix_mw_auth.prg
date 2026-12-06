@@ -190,6 +190,14 @@ RETURN .T.
 FUNCTION UCurrentUser()
 RETURN s_hCurrentUser
 
+// [C9] Reset explicito del THREAD STATIC s_hCurrentUser. Sin esto el
+// worker reciclado veria al usuario de la peticion anterior desde
+// UCurrentUser()/UHasRole()/UGetRoles(). Llamado por HIX_RouteDispatch
+// al inicio y al final de cada request.
+FUNCTION HIX_MwAuthResetThread()
+   s_hCurrentUser := NIL
+RETURN NIL
+
 // UHasRole( cRole )      -> .T. if user has the role (any ops or full access)
 // UHasRole( cRole, cOp ) -> .T. if user has the role with op cOp
 // roles hash: key=role, value="" (full) or "op1;op2" (granular).
@@ -311,6 +319,11 @@ STATIC FUNCTION _HixAuthDoLogin( oCtx )
    ENDIF
 
    HIX_SessionSet( oCtx, s_cSessionKey, hUser )
+   // [A3] Rotar el SID tras validar credenciales para prevenir session
+   // fixation: quien conocía el SID pre-login no debe seguir dentro con
+   // ese mismo SID post-login. Rotate preserva el hash de datos (incluye
+   // el usuario que acabamos de meter) y tombstonea el SID antiguo.
+   HIX_SessionRotate( oCtx )
    HIX_SessionSave( oCtx )
 
    oCtx:lHandled := .T.

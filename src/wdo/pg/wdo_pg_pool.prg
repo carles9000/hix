@@ -84,7 +84,7 @@ FUNCTION WDO_InitPoolPgEx( cKey, hParams )
    LOCAL cHost, cUser, cPwd, cDb, cDllPath, cBErrorName
    LOCAL cSslMode, cAppName, cClientEnc
    LOCAL nPort, nSize, nTimeoutMs, nReadTimeout, nConnectTimeout
-   LOCAL lPing
+   LOCAL lPing, lWarnNoTls
    LOCAL bError
 
    IF Empty( cKey )
@@ -113,6 +113,8 @@ FUNCTION WDO_InitPoolPgEx( cKey, hParams )
    cSslMode        := hb_HGetDef( hParams, "sslmode",          "" )
    cAppName        := hb_HGetDef( hParams, "application_name", WDO_PG_DEFAULT_APPNAME )
    cClientEnc      := hb_HGetDef( hParams, "client_encoding",  "" )
+   //  [G12] Emite WARN cuando la conexión no fuerza TLS.
+   lWarnNoTls      := hb_HGetDef( hParams, "warn_no_tls",      .T. )
 
    IF hb_HHasKey( hParams, "berror_block" )
       bError := hParams[ "berror_block" ]
@@ -124,7 +126,7 @@ FUNCTION WDO_InitPoolPgEx( cKey, hParams )
       HB_SYMBOL_UNUSED( nIdx ), ;
       _WdoPgPoolNew( cHost, cUser, cPwd, cDb, nPort, bError, cDllPath, cKey, ;
                      nReadTimeout, nConnectTimeout, ;
-                     cSslMode, cAppName, cClientEnc ) }
+                     cSslMode, cAppName, cClientEnc, lWarnNoTls ) }
 
    HIX_Dbg( "[WDO_PgPool] InitPoolPgEx[" + cKey + "]: BEGIN " + cUser + "@" + cHost + ":" + ;
             hb_NToS( nPort ) + "/" + cDb + " size=" + hb_NToS( nSize ) + ;
@@ -186,7 +188,7 @@ RETU WDO_Get( WDO_PG_POOL_KEY )
 
 STATIC FUNCTION _WdoPgPoolNew( cHost, cUser, cPwd, cDb, nPort, bError, cDllPath, cKey, ;
                                nReadTimeout, nConnectTimeout, ;
-                               cSslMode, cAppName, cClientEnc )
+                               cSslMode, cAppName, cClientEnc, lWarnNoTls )
 
    //  Defer Open() so we can set the DATAs that drive the connstring
    //  (statement_timeout, connect_timeout, sslmode, application_name,
@@ -208,6 +210,9 @@ STATIC FUNCTION _WdoPgPoolNew( cHost, cUser, cPwd, cDb, nPort, bError, cDllPath,
       ENDIF
       IF HB_ISSTRING( cClientEnc ) .AND. ! Empty( cClientEnc )
          oConn:cClientEncoding := cClientEnc
+      ENDIF
+      IF HB_ISLOGICAL( lWarnNoTls )
+         oConn:lWarnNoTls := lWarnNoTls
       ENDIF
       IF bError != NIL
          oConn:bError := bError

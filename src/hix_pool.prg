@@ -66,6 +66,8 @@ CLASS THixPool
    DATA nAlertPct      INIT 75
    DATA nStopGraceMs   INIT 30000   // grace por worker en Stop() — audit A2.02
    DATA nDirtyExits    INIT 0       // workers force-quit en el ultimo Stop()
+   DATA nUnconfirmedExits INIT 0    // workers que NO respondieron al quit (D4)
+   DATA nConfirmPollMs INIT 100     // ventana de confirmacion post-quit (D4)
 
    METHOD New( cTipo, bWorkerFunc )
    METHOD Init()
@@ -127,8 +129,27 @@ METHOD Init() CLASS THixPool
 
    LOCAL i
 
+   // [D20] guard contra doble Init mientras el pool este vivo.
+   // Un segundo Init() sin Stop() previo abandonaria los workers
+   // del primer arranque: la lista aWorkers se reasignaria y los
+   // handles del primer lote quedarian huerfanos (no hay forma de
+   // volver a hacerles join). Rechazar la llamada deja al caller
+   // responsable de invocar Stop() antes.
+   IF ::lRunning .AND. Len( ::aWorkers ) > 0
+      lw( "Pool [" + ::cTipo + "] Init() ignored - already running (nWorkers=" + ;
+          hb_NToS( Len( ::aWorkers ) ) + ")" )
+      RETURN Self
+   ENDIF
+
    ::lRunning := .T.
    ::aWorkers := {}
+
+   // [B5] un restart in-process (tests, hot-reload) con el flag
+   // de shutdown WS todavia en .T. dejaria a los workers saliendo
+   // en la primera vuelta. Resetearlo aqui garantiza arranque limpio.
+   IF ::cTipo == HIX_POOL_WS
+      HIX_WsShutdownReset()
+   ENDIF
 
    FOR i := 1 TO ::nWorkers
 
@@ -148,6 +169,8 @@ RETURN Self
 METHOD Dispatch( aJob ) CLASS THixPool
 
    LOCAL nWorkers := 0, nJobs := 0
+   LOCAL lRejected := .F.
+   LOCAL nPct := 0
 
    IF ! ::lRunning
 
@@ -155,33 +178,53 @@ METHOD Dispatch( aJob ) CLASS THixPool
 
    ENDIF
 
-   // Verificar saturación antes de encolar
+   // [D1] admisión atómica: check-de-saturación + insert bajo un solo
+   // mutex. Sin este lock, dos threads pueden leer nJobs = nQueueMax-1
+   // via hb_mutexQueueInfo y ambos pasar el check antes de que el otro
+   // haga hb_mutexNotify, encolando mas de nQueueMax jobs.
+   //
+   // [D2 — mismo lock] re-chequear lRunning dentro del lock evita
+   // encolar un job cuando Stop() marca .F. en paralelo (patron
+   // double-checked locking para shutdown).
+   hb_mutexLock( ::oMutex )
+
+   IF ! ::lRunning
+      hb_mutexUnlock( ::oMutex )
+      RETURN .F.
+   ENDIF
+
    hb_mutexQueueInfo( ::oQueue, @nWorkers, @nJobs )
 
    IF nJobs >= ::nQueueMax
 
+      lRejected := .T.
+
+   ELSE
+
+      // Encolar bajo el mismo lock para que el par (check, notify) sea
+      // atomico respecto a otros Dispatch() concurrentes.
+      hb_mutexNotify( ::oQueue, aJob )
+      ::nDispatched++
+
+      IF nJobs > 0 .AND. ::nQueueMax > 0
+         nPct := Int( nJobs * 100 / ::nQueueMax )
+      ENDIF
+
+   ENDIF
+
+   hb_mutexUnlock( ::oMutex )
+
+   IF lRejected
       HIX_Metric( HIXM_SATURATED )
       le( "Pool [" + ::cTipo + "] FULL (" + hb_NToS( nJobs ) + ") — rejecting job" )
       RETURN .F.
-
    ENDIF
 
-   // Alerta de capacidad
-
-   IF nJobs > 0 .AND. ( nJobs * 100 / ::nQueueMax ) >= ::nAlertPct
-
+   // Alerta de capacidad fuera del lock (metrica + log no bloqueante).
+   IF nPct >= ::nAlertPct
       HIX_Metric( HIXM_SATURATED )
-      lw( "Pool [" + ::cTipo + "] at " + ;
-         hb_NToS( Int( nJobs * 100 / ::nQueueMax ) ) + "% capacity" )
-
+      lw( "Pool [" + ::cTipo + "] at " + hb_NToS( nPct ) + "% capacity" )
    ENDIF
-
-   // Encolar: el mutex actúa como cola FIFO
-   hb_mutexNotify( ::oQueue, aJob )
-
-   hb_mutexLock( ::oMutex )
-   ::nDispatched++
-   hb_mutexUnlock( ::oMutex )
 
 RETURN .T.
 
@@ -214,12 +257,42 @@ METHOD Stop() CLASS THixPool
 
    LOCAL hThread, i
    LOCAL nGraceMs  := ::nStopGraceMs
-   LOCAL nGraceSec := nGraceMs / 1000.0   // hb_threadWait usa segundos
-   LOCAL nRet, nDirty := 0
+   LOCAL nDeadline := hb_MilliSeconds() + nGraceMs   // D3: plazo global
+   LOCAL nRemainMs, nRemainSec
+   LOCAL nRet, nDirty := 0, nUnconf := 0
+   LOCAL nConfirmSec := Max( 0, ::nConfirmPollMs ) / 1000.0   // D4
+
+   // [D20] idempotente. Si Stop() ya se invoco y la lista de workers
+   // esta vacia, volver a entrar emitiria NIL sentinels a una cola sin
+   // suscriptores y ejecutaria hb_threadJoin sobre handles ya liberados.
+   IF ! ::lRunning .AND. Len( ::aWorkers ) == 0
+      RETURN Self
+   ENDIF
 
    l( "Pool [" + ::cTipo + "] stopping..." )
-   ::lRunning     := .F.
-   ::nDirtyExits  := 0
+
+   // [D2] flip de lRunning bajo ::oMutex — el mismo mutex que Dispatch
+   // toma para hacer check+notify atomicos (D1). Sin este lock, un
+   // Dispatch concurrente que ya estuviese entre el check de lRunning
+   // de fuera y el de dentro del lock podria encolar un job tras Stop().
+   // Al serializar el flip con la admision, cualquier Dispatch posterior
+   // al unlock siguiente ve ::lRunning==.F. deterministicamente.
+   hb_mutexLock( ::oMutex )
+   ::lRunning := .F.
+   hb_mutexUnlock( ::oMutex )
+
+   ::nDirtyExits        := 0
+   ::nUnconfirmedExits  := 0
+
+   // [B5] WS pool: los workers ociosos estan bloqueados dentro de
+   // _HixWSFrameLoop leyendo frames (timeout 1 s) y no vuelven a
+   // la cola para ver el NIL sentinel. Activar el flag hace que
+   // salgan al empezar la siguiente vuelta (<=1 s) en lugar de
+   // esperar nStopGraceMs (30 s por hilo, en serie por el join).
+   IF ::cTipo == HIX_POOL_WS
+      HIX_WsShutdownBegin()
+   ENDIF
+
    // Wake each worker with NIL so they drain pending jobs (FIFO) and exit cleanly
 
    FOR i := 1 TO ::nWorkers
@@ -228,19 +301,58 @@ METHOD Stop() CLASS THixPool
 
    NEXT
 
+   // [D3] plazo global, no por-worker. Con nStopGraceMs=30000 y 64
+   // workers colgados, el patron antiguo (nGraceSec por worker en
+   // serie) tardaba hasta 32 min en peor caso. Ahora calculamos
+   // tiempo restante contra nDeadline en cada iteracion. Cuando se
+   // agota, el wait sigue haciendose con timeout 0 (poll instantaneo)
+   // para distinguir workers ya-terminados-pero-no-reaped de los
+   // genuinamente colgados: los primeros se join()an sin quit force,
+   // los segundos se force-quit+detach. Peor caso: nStopGraceMs total
+   // para todo el pool.
    FOR EACH hThread IN ::aWorkers
 
-      // hb_threadWait devuelve 0 en timeout, >0 (índice) si el thread terminó
-      nRet := hb_threadWait( hThread, nGraceSec )
+      nRemainMs  := nDeadline - hb_MilliSeconds()
+      nRemainSec := Max( 0, nRemainMs ) / 1000.0
+
+      // hb_threadWait devuelve 0 en timeout, >0 (índice) si el thread terminó.
+      // Con nRemainSec==0 es un poll no bloqueante — util cuando el plazo
+      // global ya expiro pero el worker podria haber terminado cooperativamente.
+      nRet := hb_threadWait( hThread, nRemainSec )
 
       IF nRet == 0
-         // Timeout — worker no cooperó: forzar quit y detach para no leakear
+         // Timeout (incluye plazo global agotado) — worker no reap-eable
+         // cooperativamente: emitir quit y confirmar salida.
          hb_threadQuitRequest( hThread )
-         hb_threadDetach( hThread )
          nDirty++
          ::nDirtyExits++
          HIX_Metric( HIXM_POOL_DIRTY_EXIT )
-         lw( "Pool [" + ::cTipo + "] worker dirty exit — thread quit forced" )
+
+         // [D4] confirmacion post-quit. hb_threadQuitRequest solo marca
+         // el thread para salida en el proximo VM check-point; si el
+         // worker esta en un syscall no interrumpible (p.ej. hb_idleSleep
+         // largo, recv bloqueante) no respondera. Damos nConfirmPollMs
+         // por-worker — si sale en ese plazo hacemos join normal, si no
+         // detach + incremento de nUnconfirmedExits para distinguir
+         // workers "dirty pero contenidos" de "leaked".
+         nRet := hb_threadWait( hThread, nConfirmSec )
+         IF nRet == 0
+            hb_threadDetach( hThread )
+            nUnconf++
+            ::nUnconfirmedExits++
+            IF nRemainMs <= 0
+               lw( "Pool [" + ::cTipo + "] worker UNCONFIRMED exit — ignored quit after global grace" )
+            ELSE
+               lw( "Pool [" + ::cTipo + "] worker UNCONFIRMED exit — ignored quit request" )
+            ENDIF
+         ELSE
+            hb_threadJoin( hThread )
+            IF nRemainMs <= 0
+               lw( "Pool [" + ::cTipo + "] worker dirty exit — global grace expired (quit confirmed)" )
+            ELSE
+               lw( "Pool [" + ::cTipo + "] worker dirty exit — thread quit forced (confirmed)" )
+            ENDIF
+         ENDIF
       ELSE
          // Terminó cooperativamente — reap normal
          hb_threadJoin( hThread )
@@ -250,10 +362,22 @@ METHOD Stop() CLASS THixPool
 
    IF nDirty > 0
       lw( "Pool [" + ::cTipo + "] stopped with " + hb_NToS( nDirty ) + ;
-          " dirty exit(s) of " + hb_NToS( ::nWorkers ) )
+          " dirty exit(s) of " + hb_NToS( ::nWorkers ) + ;
+          " (unconfirmed: " + hb_NToS( nUnconf ) + ")" )
    ELSE
       l( "Pool [" + ::cTipo + "] stopped cleanly" )
    ENDIF
+
+   // [B5] workers del pool WS ya salieron — soltar el flag para
+   // que el modulo quede reutilizable (restart in-process / tests
+   // que invocan HIX_WSTestRunFrameLoop sin crear pool nuevo).
+   IF ::cTipo == HIX_POOL_WS
+      HIX_WsShutdownReset()
+   ENDIF
+
+   // [D20] vaciar la lista para que llamadas posteriores a Stop()
+   // sean no-op (ver guard al inicio del metodo).
+   ::aWorkers := {}
 
 RETURN Self
 

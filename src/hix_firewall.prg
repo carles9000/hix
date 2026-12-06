@@ -8,10 +8,14 @@
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
 
+#include "hix_logger.ch"
+
 // Estado global (configurado antes de Start(), leido desde _AcceptLoop)
-STATIC saFilter := NIL
-STATIC scMode   := "blacklist"
-STATIC slActive := .F.
+STATIC saFilter   := NIL
+STATIC scMode     := "blacklist"
+STATIC slActive   := .F.
+STATIC slLastOk   := .T.        // [H6] resultado del ultimo Setup
+STATIC scLastErr  := ""         // [H6] filter que fallo (para diagnostico)
 
 // ============================================================
 // API publica
@@ -20,6 +24,12 @@ STATIC slActive := .F.
 // Configura el firewall. Llamar antes de THixServer:Start().
 // cFilter: IPs/CIDRs/rangos separados por espacio; prefijo ! para excluir
 // cMode: "blacklist" (bloquea los listados) | "whitelist" (permite solo los listados)
+//
+// [H6] Devuelve .T. si el filtro se aplico (incluye el caso "cFilter vacio").
+// Devuelve .F. si cFilter no vacio pero el parse fallo — en ese caso el
+// firewall queda inactivo (fail-closed logico: ninguna IP cae en el filtro)
+// y se emite un WARN. Antes la funcion devolvia NIL en silencio y el
+// operador asumia que la lista estaba cargada.
 FUNCTION HIX_FirewallSetup( cFilter, cMode )
 
    LOCAL aOut
@@ -33,11 +43,13 @@ FUNCTION HIX_FirewallSetup( cFilter, cMode )
 
    ENDIF
 
-   slActive := .F.
+   slActive  := .F.
+   slLastOk  := .T.
+   scLastErr := ""
 
    IF Empty( cFilter )
 
-      RETURN NIL
+      RETURN .T.
 
    ENDIF
 
@@ -46,10 +58,15 @@ FUNCTION HIX_FirewallSetup( cFilter, cMode )
       saFilter := aOut
       scMode   := cMode
       slActive := .T.
+      RETURN .T.
 
    ENDIF
 
-RETURN NIL
+   slLastOk  := .F.
+   scLastErr := cFilter
+   lw( "firewall setup: invalid filter '" + cFilter + "' — firewall NOT active" )
+
+RETURN .F.
 
 // Desactiva el firewall (permite toda IP).
 FUNCTION HIX_FirewallClear()
@@ -636,3 +653,15 @@ STATIC FUNCTION _HixFwIsValidNetmask( nMask )
    nPlusOne  := nInverted + 1
 
 RETURN hb_bitAnd( nInverted, nPlusOne ) == 0
+
+// [H6] Test hooks — expone el estado interno para que
+// hix_test_audit_h6.prg pueda asertar que un filtro invalido NO
+// deja el firewall en "activo con whitelist vacia".
+FUNCTION HIX_FirewallIsActiveForTest()
+RETURN slActive
+
+FUNCTION HIX_FirewallLastOkForTest()
+RETURN slLastOk
+
+FUNCTION HIX_FirewallLastErrForTest()
+RETURN scLastErr

@@ -1,4 +1,4 @@
-﻿/*-----------------------------------------------------------
+/*-----------------------------------------------------------
   File ......: hix_zombie.prg
   Author.....: Carles Aubia Floresvi (Charly 9000)
   Created....: 2026-05-06
@@ -15,6 +15,16 @@
 STATIC s_hZombies := NIL   // hash { nID => aRec }
 STATIC s_hMutex   := NIL
 STATIC s_nNextID  := 1
+
+// [D9/D10] Umbrales del scan lazy
+// Un ZOMBIE más viejo que esto pasa a STUCK y deja de contar para el
+// freno 503. El contador alimenta HIX_ZOMBIE_THROTTLE/CRITICAL; si no
+// cambiamos de estado, 10 zombies colgados en CPU puro dejarían el
+// server rechazando requests para siempre.
+#DEFINE HIX_ZOMBIE_STUCK_SECS        120   // D10: ZOMBIE > 2min → STUCK
+#DEFINE HIX_ZOMBIE_DEAD_PURGE_SECS   300   // D9:  DEAD > 5min → borrar
+#DEFINE HIX_ZOMBIE_STUCK_PURGE_SECS  3600  // D9:  STUCK > 1h → borrar
+#DEFINE HIX_ZOMBIE_MAX_ENTRIES       500   // D9:  cap duro total
 
 // Índices del registro
 #DEFINE ZB_PATH      1
@@ -93,17 +103,122 @@ FUNCTION HIX_ZombieDead( nID )
 RETURN NIL
 
 // ------------------------------------------------------------
-// Contar zombies vivos
+// [D9/D10] Scan lazy: clasifica/purga sobre el registro.
+//   - ZOMBIE joven      → cuenta en "young" (alimenta el freno 503)
+//   - ZOMBIE viejo      → se promociona a STUCK (ya no cuenta)
+//   - DEAD / STUCK muy antiguos → se eliminan del hash
+//
+// Se llama desde HIX_ZombieCount en cada dispatch, así que debe ser
+// barato: O(N) sobre el hash con lock corto. N queda acotado por
+// HIX_ZOMBIE_MAX_ENTRIES (cap duro al final).
+//
+// Retorna { "young", "stuck", "dead", "purged" }.
+// ------------------------------------------------------------
+FUNCTION HIX_ZombieScan()
+
+   LOCAL h          := { "young" => 0, "stuck" => 0, "dead" => 0, "purged" => 0 }
+   LOCAL tNow       := hb_DateTime()
+   LOCAL tStuck     := tNow - ( HIX_ZOMBIE_STUCK_SECS       / 86400 )
+   LOCAL tPurgeD    := tNow - ( HIX_ZOMBIE_DEAD_PURGE_SECS  / 86400 )
+   LOCAL tPurgeS    := tNow - ( HIX_ZOMBIE_STUCK_PURGE_SECS / 86400 )
+   LOCAL aPurge     := {}
+   LOCAL aExtra, i
+
+   IF s_hMutex == NIL ; RETURN h ; ENDIF
+
+   hb_mutexLock( s_hMutex )
+
+   hb_HEval( s_hZombies, {| nID, aRec | _HixZombieClassify( nID, aRec, h, aPurge, tStuck, tPurgeD, tPurgeS ) } )
+
+   // Fase 1: purga las entradas acumuladas (DEAD y STUCK antiguos)
+   FOR i := 1 TO Len( aPurge )
+      hb_HDel( s_hZombies, aPurge[ i ] )
+   NEXT
+
+   // Fase 2: cap duro. Si tras la purga sigue habiendo demasiadas
+   // entradas (ataque sostenido, miles de timeouts en poco tiempo),
+   // tira los STUCK más viejos. Nunca toca ZOMBIE jóvenes — esos
+   // son los que llevan recursos vivos del handler.
+   IF Len( s_hZombies ) > HIX_ZOMBIE_MAX_ENTRIES
+      aExtra := _HixZombieOldestStuck( Len( s_hZombies ) - HIX_ZOMBIE_MAX_ENTRIES )
+      FOR i := 1 TO Len( aExtra )
+         hb_HDel( s_hZombies, aExtra[ i ] )
+      NEXT
+      lw( "ZombieScan: cap " + hb_NToS( HIX_ZOMBIE_MAX_ENTRIES ) + ;
+          " excedido, drop " + hb_NToS( Len( aExtra ) ) + " STUCK antiguos" )
+      h[ "purged" ] += Len( aExtra )
+   ENDIF
+
+   hb_mutexUnlock( s_hMutex )
+
+   h[ "purged" ] += Len( aPurge )
+
+   IF h[ "purged" ] > 0
+      ld( "ZombieScan: purged " + hb_NToS( h[ "purged" ] ) + ;
+          " (young=" + hb_NToS( h[ "young" ] ) + ;
+          " stuck="  + hb_NToS( h[ "stuck" ] ) + ;
+          " dead="   + hb_NToS( h[ "dead"  ] ) + ")" )
+   ENDIF
+
+RETURN h
+
+STATIC FUNCTION _HixZombieClassify( nID, aRec, h, aPurge, tStuck, tPurgeD, tPurgeS )
+
+   HB_SYMBOL_UNUSED( nID )
+
+   DO CASE
+      CASE aRec[ ZB_STATUS ] == "DEAD"
+         IF aRec[ ZB_DEAD ] != NIL .AND. aRec[ ZB_DEAD ] <= tPurgeD
+            AAdd( aPurge, nID )
+         ELSE
+            h[ "dead" ]++
+         ENDIF
+
+      CASE aRec[ ZB_STATUS ] == "ZOMBIE"
+         IF aRec[ ZB_BORN ] <= tStuck
+            // [D10] Promoción a STUCK: deja de contar para el freno 503.
+            aRec[ ZB_STATUS ] := "STUCK"
+            h[ "stuck" ]++
+         ELSE
+            h[ "young" ]++
+         ENDIF
+
+      CASE aRec[ ZB_STATUS ] == "STUCK"
+         IF aRec[ ZB_BORN ] <= tPurgeS
+            AAdd( aPurge, nID )
+         ELSE
+            h[ "stuck" ]++
+         ENDIF
+   ENDCASE
+
+RETURN NIL
+
+STATIC FUNCTION _HixZombieOldestStuck( nTarget )
+
+   LOCAL aAll := {}
+   LOCAL aOut := {}
+   LOCAL i
+
+   hb_HEval( s_hZombies, {| nID, aRec | iif( aRec[ ZB_STATUS ] == "STUCK", AAdd( aAll, { nID, aRec[ ZB_BORN ] } ), NIL ) } )
+
+   ASort( aAll, , , {| x, y | x[ 2 ] < y[ 2 ] } )
+
+   nTarget := Min( nTarget, Len( aAll ) )
+   FOR i := 1 TO nTarget
+      AAdd( aOut, aAll[ i ][ 1 ] )
+   NEXT
+
+RETURN aOut
+
+// ------------------------------------------------------------
+// Contar zombies vivos — solo "young" cuenta para el freno 503.
+// Delega en HIX_ZombieScan que además hace housekeeping lazy.
 // ------------------------------------------------------------
 FUNCTION HIX_ZombieCount()
 
-   LOCAL n := 0
+   LOCAL h := HIX_ZombieScan()
 
-   hb_mutexLock( s_hMutex )
-   hb_HEval( s_hZombies, {| k, v | iif( v[ ZB_STATUS ] == "ZOMBIE", n++, NIL ) } )
-   hb_mutexUnlock( s_hMutex )
-
-RETURN n
+RETURN h[ "young" ]
 
 // ------------------------------------------------------------
 FUNCTION HIX_ZombieOverload( nMax )
@@ -142,7 +257,9 @@ hb_mutexUnlock( s_hMutex )
 RETURN aReport
 
 // ------------------------------------------------------------
-// Purgar entradas DEAD antiguas (housekeeping)
+// Purgar entradas DEAD antiguas (housekeeping legacy, mantenido
+// por compatibilidad). HIX_ZombieScan ya hace esto automáticamente
+// cada vez que se cuenta — llamar manualmente es idempotente.
 // ------------------------------------------------------------
 FUNCTION HIX_ZombiePurge( nMaxAgeSecs )
 
@@ -181,3 +298,45 @@ ld( "ZombiePurge: " + hb_NToS( nPurged ) + " entradas eliminadas" )
 ENDIF
 
 RETURN nPurged
+
+// ------------------------------------------------------------
+// [D9/D10 tests] Helper semi-privado: retroceder ZB_BORN de una
+// entrada para simular zombies antiguos en tests. NO usar en app.
+// ------------------------------------------------------------
+FUNCTION HIX_ZombieDebugAge( nID, nAgeSecs )
+
+   LOCAL lOk := .F.
+   LOCAL tBack
+
+   IF s_hMutex == NIL ; RETURN .F. ; ENDIF
+
+   tBack := hb_DateTime() - ( nAgeSecs / 86400 )
+
+   hb_mutexLock( s_hMutex )
+   IF hb_HHasKey( s_hZombies, nID )
+      s_hZombies[ nID ][ ZB_BORN ] := tBack
+      IF s_hZombies[ nID ][ ZB_DEAD ] != NIL
+         s_hZombies[ nID ][ ZB_DEAD ] := tBack
+      ENDIF
+      lOk := .T.
+   ENDIF
+   hb_mutexUnlock( s_hMutex )
+
+RETURN lOk
+
+// ------------------------------------------------------------
+// [D9/D10 tests] Resetea el registro completo. Solo para tests.
+// ------------------------------------------------------------
+FUNCTION HIX_ZombieDebugReset()
+
+   IF s_hMutex == NIL
+      HIX_ZombieInit()
+      RETURN NIL
+   ENDIF
+
+   hb_mutexLock( s_hMutex )
+   s_hZombies := hb_Hash()
+   s_nNextID  := 1
+   hb_mutexUnlock( s_hMutex )
+
+RETURN NIL

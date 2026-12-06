@@ -99,6 +99,12 @@ CLASS WDO_Sqlite3 FROM WDO
    DATA oPool                          INIT NIL
    DATA cPoolKey                       INIT "-"
 
+   //  [G15] Stmts vivos. Release() los Free() antes de devolver la
+   //  conn al pool para evitar que un destructor tardío de
+   //  WDO_Sqlite3Stmt dispare sqlite3_finalize sobre una conn que
+   //  otro hilo está usando (crítico en pool_size=1 singleton).
+   DATA aLiveStmts                     INIT {}
+
    //  PRAGMAs
    DATA cJournalMode                   INIT 'WAL'
    DATA cSynchronous                   INIT 'NORMAL'
@@ -292,6 +298,7 @@ METHOD Open() CLASS WDO_Sqlite3
 
       //  Cipher PRAGMAs that MUST run before any non-key statement so
       //  the derived key uses the requested iteration count / page size.
+      //  [G16] cHmacAlg / cKdfAlg whitelisted — invalid values dropped.
       IF ::nKdfIter > 0
          ::SqliteExec( "PRAGMA cipher_kdf_iter = " + hb_NToS( ::nKdfIter ) )
       ENDIF
@@ -299,10 +306,20 @@ METHOD Open() CLASS WDO_Sqlite3
          ::SqliteExec( "PRAGMA cipher_page_size = " + hb_NToS( ::nCipherPageSize ) )
       ENDIF
       IF ! Empty( ::cHmacAlg )
-         ::SqliteExec( "PRAGMA cipher_hmac_algorithm = " + ::cHmacAlg )
+         IF _WdoSqliteValidHmacAlgorithm( ::cHmacAlg )
+            ::SqliteExec( "PRAGMA cipher_hmac_algorithm = " + ::cHmacAlg )
+         ELSE
+            _d( "WDO_Sqlite3: invalid cipher_hmac_algorithm '" + ::cHmacAlg + ;
+                "' discarded. Accepted: HMAC_SHA1|HMAC_SHA256|HMAC_SHA512" )
+         ENDIF
       ENDIF
       IF ! Empty( ::cKdfAlg )
-         ::SqliteExec( "PRAGMA cipher_kdf_algorithm = " + ::cKdfAlg )
+         IF _WdoSqliteValidKdfAlgorithm( ::cKdfAlg )
+            ::SqliteExec( "PRAGMA cipher_kdf_algorithm = " + ::cKdfAlg )
+         ELSE
+            _d( "WDO_Sqlite3: invalid cipher_kdf_algorithm '" + ::cKdfAlg + ;
+                "' discarded. Accepted: PBKDF2_HMAC_SHA1|PBKDF2_HMAC_SHA256|PBKDF2_HMAC_SHA512" )
+         ENDIF
       ENDIF
 
       //  Verify the key by touching sqlite_master. A wrong key or
@@ -324,11 +341,22 @@ METHOD Open() CLASS WDO_Sqlite3
 
    //  Operational PRAGMAs: WAL journal, fsync policy, foreign keys.
    //  Failures here are not fatal â€” they log and continue.
+   //  [G16] cJournalMode / cSynchronous whitelisted — invalid dropped.
    IF ! Empty( ::cJournalMode )
-      ::SqliteExec( "PRAGMA journal_mode = " + ::cJournalMode )
+      IF _WdoSqliteValidJournalMode( ::cJournalMode )
+         ::SqliteExec( "PRAGMA journal_mode = " + ::cJournalMode )
+      ELSE
+         _d( "WDO_Sqlite3: invalid journal_mode '" + ::cJournalMode + ;
+             "' discarded. Accepted: DELETE|TRUNCATE|PERSIST|MEMORY|WAL|OFF" )
+      ENDIF
    ENDIF
    IF ! Empty( ::cSynchronous )
-      ::SqliteExec( "PRAGMA synchronous = " + ::cSynchronous )
+      IF _WdoSqliteValidSynchronous( ::cSynchronous )
+         ::SqliteExec( "PRAGMA synchronous = " + ::cSynchronous )
+      ELSE
+         _d( "WDO_Sqlite3: invalid synchronous '" + ::cSynchronous + ;
+             "' discarded. Accepted: OFF|NORMAL|FULL|EXTRA (or 0..3)" )
+      ENDIF
    ENDIF
    IF ::lForeignKeys
       ::SqliteExec( "PRAGMA foreign_keys = ON" )
@@ -479,7 +507,16 @@ METHOD Exec( cSql ) CLASS WDO_Sqlite3
       RETU .F.
    ENDIF
 
-   IF( ::lLog, _d( 'WDO ' + cSql ), NIL )
+   //  [G4] Rechazar multi-statement SQL (sqlite3_exec los permite nativamente,
+   //  pero el modelo HIX es: un stmt por llamada; multi → Prepare + Execute N veces).
+   IF WDO_IsMultiStatement( cSql, .F. )
+      ::SetError( _( 'WDO_ERR_MULTI_STMT_FORBIDDEN', ;
+                     'multi-statement SQL rejected: use Prepare() or separate calls' ) )
+      WDO_Metric( WDOM_QUERIES_ERRORS )
+      RETU .F.
+   ENDIF
+
+   IF( ::lLog, _d( 'WDO ' + WDO_MaskSqlLiterals( cSql ) ), NIL )
 
    nT0 := hb_MilliSeconds()
 
@@ -512,6 +549,14 @@ METHOD Query( cSql ) CLASS WDO_Sqlite3
       RETU NIL
    ENDIF
 
+   //  [G4] Rechazar multi-statement SQL antes de Prepare.
+   IF WDO_IsMultiStatement( cSql, .F. )
+      ::SetError( _( 'WDO_ERR_MULTI_STMT_FORBIDDEN', ;
+                     'multi-statement SQL rejected: use Prepare() or separate calls' ) )
+      WDO_Metric( WDOM_QUERIES_ERRORS )
+      RETU NIL
+   ENDIF
+
    nT0  := hb_MilliSeconds()
    oStmt := ::Prepare( cSql )
 
@@ -539,13 +584,26 @@ RETU oStmt
 
 METHOD Prepare( cSql ) CLASS WDO_Sqlite3
 
+   LOCAL oStmt
+
    IF ValType(::pDb) != "P"
       RETU NIL
    ENDIF
 
    ::nStmtSeq++
 
-RETU WDO_Sqlite3Stmt():New( SELF, cSql )
+   oStmt := WDO_Sqlite3Stmt():New( SELF, cSql )
+
+   //  [G15] Registrar stmt vivo. Release() / Close() del pool los Free()
+   //  antes de devolver la conn. Lock recursivo — el mutex ya puede
+   //  estar tomado por el mismo hilo desde dentro de Stmt:New (G7).
+   IF oStmt != NIL
+      hb_mutexLock( ::hMutex )
+      AAdd( ::aLiveStmts, oStmt )
+      hb_mutexUnlock( ::hMutex )
+   ENDIF
+
+RETU oStmt
 
 //	-------------------------------------------------------  //
 //  IsTable: cheap sqlite_master lookup.
@@ -1180,3 +1238,46 @@ RETU NIL
 
 FUNCTION wdo_sqlite3_addslashes( c )
 RETU StrTran( c, "'", "''" )
+
+//	-------------------------------------------------------  //
+//  [G16] Whitelist para PRAGMA values. Los cuatro campos de hParams
+//  (`journal_mode`, `synchronous`, `cipher_hmac_algorithm`,
+//  `cipher_kdf_algorithm`) acaban concatenados en `PRAGMA x = <val>`
+//  sin quoting posible (SQLite no acepta literal-form para PRAGMA
+//  values). Un atacante con permiso de escritura en `hix.json` podría
+//  inyectar `"WAL; ATTACH DATABASE '/pwn' AS p; --"` y conseguir
+//  ejecución SQL arbitraria durante Open(). La whitelist corta el
+//  vector: valores fuera de la lista se descartan + WARN (coherente
+//  con el patrón `_WdoPgValidSslMode` de G6).
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoSqliteValidJournalMode( cMode )
+
+   LOCAL cUp := Upper( AllTrim( cMode ) )
+
+RETU ( "|" + cUp + "|" ) $ "|DELETE|TRUNCATE|PERSIST|MEMORY|WAL|OFF|"
+
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoSqliteValidSynchronous( cSync )
+
+   LOCAL cUp := Upper( AllTrim( cSync ) )
+
+RETU ( "|" + cUp + "|" ) $ "|OFF|NORMAL|FULL|EXTRA|0|1|2|3|"
+
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoSqliteValidHmacAlgorithm( cAlg )
+
+   LOCAL cUp := Upper( AllTrim( cAlg ) )
+
+RETU ( "|" + cUp + "|" ) $ "|HMAC_SHA1|HMAC_SHA256|HMAC_SHA512|"
+
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoSqliteValidKdfAlgorithm( cAlg )
+
+   LOCAL cUp := Upper( AllTrim( cAlg ) )
+
+RETU ( "|" + cUp + "|" ) $ ;
+     "|PBKDF2_HMAC_SHA1|PBKDF2_HMAC_SHA256|PBKDF2_HMAC_SHA512|"

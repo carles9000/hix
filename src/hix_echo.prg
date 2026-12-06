@@ -20,23 +20,28 @@ THREAD STATIC s_cBlockEcho     // buffer per-thread para @prg blocks
 // ------------------------------------------------------------
 FUNCTION HIX_Echo( ... )
 
-   LOCAL aP, i, oReq, nLen 
-   
+   LOCAL aP, i, oReq, nLen, cChunk
+
 
    oReq := HIX_GetRequest()
    aP   := hb_AParams()
    nLen := len( aP )
-   
+
 
    IF oReq != NIL
 
+      // [D18] un solo append atomico: evita N locks (uno por arg) y evita
+      // que un hijo zombie meta bytes entre los argumentos de un mismo
+      // HIX_Echo. El build de cChunk es local al hilo (sin oReq) -> safe.
+      cChunk := ""
       FOR i := 1 TO nLen - 1
 
-         oReq:cEchoBuffer += UStr( aP[ i ] ) + ' '
+         cChunk += UStr( aP[ i ] ) + ' '
 
       NEXT
 
-      oReq:cEchoBuffer += UStr( aP[ nLen ] )
+      cChunk += UStr( aP[ nLen ] )
+      oReq:EchoAppend( cChunk )
 
    ELSE
 
@@ -142,9 +147,8 @@ FUNCTION HIX_EchoFlush( oReq )
 
    IF oR != NIL
 
-      cOut         := oR:cEchoBuffer
-      oR:cEchoBuffer := ""      
-      
+      cOut := oR:EchoTakeAndClear()   // [D18] take+clear atomico
+
    ELSE
    
       hb_default( @s_cBuffer, "" )
@@ -192,7 +196,7 @@ FUNCTION HIX_EchoClear()
 
    IF oReq != NIL
 
-      oReq:cEchoBuffer     := ""
+      oReq:EchoReset()                      // [D18] clear atomico
       oReq:cResponseMime   := "html"
       // No pisar nResponseStatus: el worker HTTP lo lee tras el dispatch
       // (HIX_AnomalyRecord). Cada peticion arranca con INIT 200 en el

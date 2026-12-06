@@ -34,7 +34,10 @@ RETURN HIX_ErrorSys( oError )
 // ============================================================
 FUNCTION HIX_ErrorSys( oError )
 
-   LOCAL lDev := UConfig( "app", "env", "dev" ) == "dev"
+   // [F7] Default "prod": sin `app.env` explicito la pagina de error
+   // detallada queda apagada. Puesta en marcha debe activar env=dev
+   // de forma consciente.
+   LOCAL lDev := Lower( UConfig( "app", "env", "prod" ) ) == "dev"
 
    IF ValType( oError ) != "O"
 
@@ -335,7 +338,8 @@ FUNCTION HIX_ErrorSysFallback( oError )
    LOCAL cDesc := ""
    LOCAL cOper := ""
    LOCAL cFile := ""
-   LOCAL cHtml
+   LOCAL cHtml := ""
+   LOCAL lDev  := Lower( UConfig( "app", "env", "prod" ) ) == "dev"
 
    IF ValType( oError ) == "O"
 
@@ -345,9 +349,16 @@ FUNCTION HIX_ErrorSysFallback( oError )
 
       ENDIF
 
-      cDesc := hb_CStr( oError:description )
-      cOper := hb_CStr( oError:operation )
-      cFile := hb_CStr( oError:filename )
+      // [H12] Solo rellenamos Description/Operation/File cuando estamos
+      // en dev. En prod el fallback se queda con HTTP code + Time (igual
+      // que HIX_ErrorSysProd) — asi el renderer last-resort no filtra
+      // paths absolutos ni mensajes de la vm cuando el template custom
+      // del operador falla.
+      IF lDev
+         cDesc := hb_CStr( oError:description )
+         cOper := hb_CStr( oError:operation )
+         cFile := hb_CStr( oError:filename )
+      ENDIF
 
    ENDIF
    

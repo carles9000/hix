@@ -244,6 +244,7 @@ METHOD FetchAll( lAssoc, aNoEscape ) CLASS WDO_PgStmt
 
    LOCAL oRs
    LOCAL aData := {}
+   LOCAL nMax  := WDO_FetchMaxRows()  //  [G14]
 
    __defaultNIL( @lAssoc,    .F. )
    __defaultNIL( @aNoEscape, {}  )
@@ -251,10 +252,18 @@ METHOD FetchAll( lAssoc, aNoEscape ) CLASS WDO_PgStmt
    IF lAssoc
       DO WHILE ( ! Empty( oRs := ::Fetch_Assoc( aNoEscape ) ) )
          AAdd( aData, oRs )
+         IF nMax > 0 .AND. Len( aData ) >= nMax
+            WDO_FetchMaxRowsWarn( "PG", nMax, Len( aData ), ::cSql )
+            EXIT
+         ENDIF
       ENDDO
    ELSE
       DO WHILE ( ! Empty( oRs := ::Fetch( aNoEscape ) ) )
          AAdd( aData, oRs )
+         IF nMax > 0 .AND. Len( aData ) >= nMax
+            WDO_FetchMaxRowsWarn( "PG", nMax, Len( aData ), ::cSql )
+            EXIT
+         ENDIF
       ENDDO
    ENDIF
 
@@ -264,10 +273,19 @@ RETU aData
 
 METHOD Free() CLASS WDO_PgStmt
 
-   LOCAL hRes
+   LOCAL hRes, nPos
 
    IF ::lFreed
       RETU NIL
+   ENDIF
+
+   //  [G15] Desregistrar del aLiveStmts de la conn para que Release()
+   //  no nos invoque de nuevo. ScopeGuard-style: idempotente via lFreed.
+   IF ::oConn != NIL .AND. ::oConn:aLiveStmts != NIL
+      nPos := AScan( ::oConn:aLiveStmts, {| x | x == SELF } )
+      IF nPos > 0
+         hb_ADel( ::oConn:aLiveStmts, nPos, .T. )
+      ENDIF
    ENDIF
 
    IF ::hRes != 0 .AND. ::oConn != NIL

@@ -337,11 +337,19 @@ RETURN .F.
 // Drive/root paths — reject EXACTLY these, but allow subdirs.
 // (An HIX app deployed at d:\myapp must be able to delete files
 // under d:\myapp\...)
+// [F4] Expandida a toda a-z (antes c..g) por paridad con Windows:
+// un deploy en h:\ no estaba cubierto y el drive root quedaba
+// borrable si HIX_AppRoot() apuntaba alli por error.
 STATIC FUNCTION _HixBlacklistExact()
-   LOCAL aList
+   LOCAL aList, cLetter
    IF _HixIsWindows()
-      aList := { "c:", "c:/", "d:", "d:/", "e:", "e:/", ;
-                 "f:", "f:/", "g:", "g:/" }
+      aList := {}
+      FOR EACH cLetter IN { "a","b","c","d","e","f","g","h","i","j", ;
+                            "k","l","m","n","o","p","q","r","s","t", ;
+                            "u","v","w","x","y","z" }
+         AAdd( aList, cLetter + ":" )
+         AAdd( aList, cLetter + ":/" )
+      NEXT
    ELSE
       aList := { "/" }
    ENDIF
@@ -349,12 +357,17 @@ RETURN aList
 
 // System paths — reject the path itself AND anything under it.
 // (Never touch c:/windows/system32/kernel32.dll no matter what.)
+// [F4] Ampliada con paths de metadata del sistema (volume info,
+// recycle bin) pero SIN meter c:/users ni /home: apps HIX validas
+// se instalan en user profile. La defensa aqui es contra misconfig
+// de HIX_AppRoot() apuntando a dirs del SO, no contra apps en user.
 STATIC FUNCTION _HixBlacklistRecursive()
    LOCAL aList
    IF _HixIsWindows()
       aList := { ;
          "c:/windows", "c:/program files", "c:/program files (x86)", ;
-         "c:/programdata", "c:/harbour", "c:/harbour.core" }
+         "c:/programdata", "c:/harbour", "c:/harbour.core", ;
+         "c:/system volume information", "c:/$recycle.bin" }
    ELSE
       aList := { "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", ;
                  "/opt", "/proc", "/root", "/sbin", "/sys", "/usr", "/var" }

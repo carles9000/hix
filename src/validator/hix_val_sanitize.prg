@@ -49,7 +49,9 @@ FUNCTION HIX_ValSanitize( cFormat, uValue )
          RETURN _ValSlug( cVal )
 
       CASE cLow == "nl2br"
-         RETURN StrTran( StrTran( cVal, Chr( 13 ) + Chr( 10 ), "<br>" ), Chr( 10 ), "<br>" )
+         // [F2] escape first, then inject <br>. Otherwise user-supplied
+         //      HTML in the input flows through verbatim (XSS).
+         RETURN StrTran( StrTran( UHtmlEncode( cVal ), Chr( 13 ) + Chr( 10 ), "<br>" ), Chr( 10 ), "<br>" )
 
       CASE cLow == "escape"
          RETURN UHtmlEncode( cVal )

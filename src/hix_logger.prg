@@ -116,6 +116,41 @@ FUNCTION HIX_TraceGetAll()
 RETURN hCopy
 
 // ============================================================
+// [E16] HIX_LogSanitize — sanitiza un string para logging seguro.
+// Strip de CR, LF y control chars (<0x20 excepto tab) para evitar
+// log-forging. Trunca a nMax bytes (default 256) para evitar que
+// un atacante infle un log file con payloads enormes.
+// ============================================================
+FUNCTION HIX_LogSanitize( cStr, nMax )
+
+   LOCAL cResult := "", i, n, c
+
+   IF cStr == NIL ; RETURN "" ; ENDIF
+   IF ValType( cStr ) != "C" ; cStr := hb_CStr( cStr ) ; ENDIF
+
+   hb_default( @nMax, 256 )
+
+   FOR i := 1 TO Min( Len( cStr ), nMax )
+
+      c := SubStr( cStr, i, 1 )
+      n := Asc( c )
+
+      // Strip control chars (<0x20) excepto tab (0x09), y DEL (0x7F)
+      IF ( n < 32 .AND. n != 9 ) .OR. n == 127
+         cResult += "."
+      ELSE
+         cResult += c
+      ENDIF
+
+   NEXT
+
+   IF Len( cStr ) > nMax
+      cResult += "...(+" + hb_NToS( Len( cStr ) - nMax ) + ")"
+   ENDIF
+
+RETURN cResult
+
+// ============================================================
 FUNCTION _l( cMsg, nLevel, cModule )
 
    hb_default( @nLevel,  HIX_LOG_INFO )

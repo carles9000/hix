@@ -57,15 +57,40 @@
 #INCLUDE "hix_logger.ch"
 #INCLUDE "hix_const.ch"
 
-STATIC s_cSecCSP := "default-src 'self'"
+STATIC s_cSecCSP        := "default-src 'self'"
+// [H9] HSTS ampliable (max_age + includeSubDomains + preload).
+STATIC s_nHstsMaxAge    := 31536000   // 1 año
+STATIC s_lHstsSubDoms   := .T.        // includeSubDomains por defecto
+STATIC s_lHstsPreload   := .F.        // preload opt-in (compromiso)
+// [H9] Referrer-Policy y Permissions-Policy. Defaults conservadores:
+// no filtrar referrer entre orígenes y bloquear sensores comunes.
+STATIC s_cReferrer      := "strict-origin-when-cross-origin"
+STATIC s_cPermissions   := "camera=(), microphone=(), geolocation=()"
 
 // ============================================================
-// HIX_MwSecHeadersSetup — set the Content-Security-Policy value.
+// HIX_MwSecHeadersSetup — set CSP, HSTS, Referrer-Policy and
+// Permissions-Policy. All params opcionales — un valor NIL
+// preserva la configuración previa.
+// [H9] Antes solo aceptaba cCSP. Ahora:
+//   cCSP            — Content-Security-Policy
+//   nHstsMaxAge     — HSTS max-age en segundos (default 31536000)
+//   lHstsSubDoms    — includeSubDomains en HSTS (default .T.)
+//   lHstsPreload    — preload token en HSTS (default .F.)
+//   cReferrer       — Referrer-Policy (default strict-origin...)
+//   cPermissions    — Permissions-Policy (default sensors off)
 // Call before oSrv:Start().
 // ============================================================
-PROCEDURE HIX_MwSecHeadersSetup( cCSP )
+PROCEDURE HIX_MwSecHeadersSetup( cCSP, nHstsMaxAge, lHstsSubDoms, ;
+                                 lHstsPreload, cReferrer, cPermissions )
 
    IF ValType( cCSP ) == "C" .AND. ! Empty( cCSP ) ; s_cSecCSP := cCSP ; ENDIF
+   IF ValType( nHstsMaxAge ) == "N" .AND. nHstsMaxAge >= 0
+      s_nHstsMaxAge := nHstsMaxAge
+   ENDIF
+   IF ValType( lHstsSubDoms ) == "L" ; s_lHstsSubDoms := lHstsSubDoms ; ENDIF
+   IF ValType( lHstsPreload ) == "L" ; s_lHstsPreload := lHstsPreload ; ENDIF
+   IF ValType( cReferrer    ) == "C" ; s_cReferrer    := cReferrer    ; ENDIF
+   IF ValType( cPermissions ) == "C" ; s_cPermissions := cPermissions ; ENDIF
 
 RETURN
 
@@ -81,15 +106,40 @@ RETURN _HixMwSecHeadersRun( oCtx, s_cSecCSP )
 FUNCTION HIX_MwSecHeadersFactory( cCSP )
 RETURN {| oCtx | _HixMwSecHeadersRun( oCtx, cCSP ) }
 
+// ============================================================
+// HIX_MwSecHeadersConfig — snapshot de la configuración actual
+// (diagnostico y tests).
+// ============================================================
+FUNCTION HIX_MwSecHeadersConfig()
+RETURN { ;
+   "csp"             => s_cSecCSP,      ;
+   "hsts_max_age"    => s_nHstsMaxAge,  ;
+   "hsts_subdomains" => s_lHstsSubDoms, ;
+   "hsts_preload"    => s_lHstsPreload, ;
+   "referrer"        => s_cReferrer,    ;
+   "permissions"     => s_cPermissions  }
+
 // ---- private helper ----
 
 STATIC FUNCTION _HixMwSecHeadersRun( oCtx, cCSP )
 
-   hb_HMerge( oCtx:oReq:hExtraHeaders, { ;
-      "X-Frame-Options"           => "DENY",             ;
-      "X-Content-Type-Options"    => "nosniff",          ;
-      "Strict-Transport-Security" => "max-age=31536000", ;
-      "Content-Security-Policy"   => cCSP                ;
-      } )
+   LOCAL cHsts  := "max-age=" + hb_NToS( s_nHstsMaxAge )
+   LOCAL hCore
+
+   IF s_lHstsSubDoms ; cHsts += "; includeSubDomains" ; ENDIF
+   IF s_lHstsPreload ; cHsts += "; preload"           ; ENDIF
+
+   hCore := { ;
+      "X-Frame-Options"           => "DENY",    ;
+      "X-Content-Type-Options"    => "nosniff", ;
+      "Strict-Transport-Security" => cHsts,     ;
+      "Content-Security-Policy"   => cCSP       }
+
+   // [H9] Solo inyectar Referrer-Policy / Permissions-Policy si están
+   // configurados — un operador que quiera omitirlos pasa "" por Setup.
+   IF ! Empty( s_cReferrer    ) ; hCore[ "Referrer-Policy"    ] := s_cReferrer    ; ENDIF
+   IF ! Empty( s_cPermissions ) ; hCore[ "Permissions-Policy" ] := s_cPermissions ; ENDIF
+
+   hb_HMerge( oCtx:oReq:hExtraHeaders, hCore )
 
 RETURN .T.

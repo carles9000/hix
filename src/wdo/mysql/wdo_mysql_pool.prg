@@ -77,6 +77,9 @@ RETU WDO_InitPoolMySqlEx( WDO_MYSQL_POOL_KEY, hParams )
 //    host, user, pwd, db, port           -- connection
 //    pool_size, timeout_ms, ping         -- pool tuning
 //    dll                                 -- explicit DLL path
+//    ssl_mode                            -- "require"|"verify-ca"|"verify-full"|"prefer"
+//    ssl_ca, ssl_cert, ssl_key           -- cert/key paths (PEM)
+//    ssl_capath, ssl_cipher              -- CA dir + cipher list override
 //    berror                              -- string: name of Harbour
 //                                            function to resolve via
 //                                            &(name+"()") at init
@@ -90,7 +93,8 @@ FUNCTION WDO_InitPoolMySqlEx( cKey, hParams )
    LOCAL oPool, bFactory, nOk
    LOCAL cHost, cUser, cPwd, cDb, cDllPath, cBErrorName, cDriver
    LOCAL nPort, nSize, nTimeoutMs, nReadTimeout, nConnectTimeout
-   LOCAL lPing
+   LOCAL lPing, lWarnNoTls, lWarnEmuPrepare
+   LOCAL cSslMode, cSslCa, cSslCert, cSslKey, cSslCaPath, cSslCipher
    LOCAL bError
 
    IF Empty( cKey )
@@ -118,6 +122,22 @@ FUNCTION WDO_InitPoolMySqlEx( cKey, hParams )
    //  exec_timeout_ms and leaves the child thread stuck in recv().
    nReadTimeout    := hb_HGetDef( hParams, "read_timeout_s",   30 )
    nConnectTimeout := hb_HGetDef( hParams, "connect_timeout_s", 10 )
+   //  [G12] Emite WARN cuando la conexión no fuerza TLS.
+   lWarnNoTls      := hb_HGetDef( hParams, "warn_no_tls",      .T. )
+   //  [G5] Emite WARN la 1a vez que la conn usa Prepare() emulado (text-level).
+   lWarnEmuPrepare := hb_HGetDef( hParams, "warn_emu_prepare", .T. )
+
+   cSslMode   := hb_HGetDef( hParams, "ssl_mode",   "" )
+   cSslCa     := hb_HGetDef( hParams, "ssl_ca",     "" )
+   cSslCert   := hb_HGetDef( hParams, "ssl_cert",   "" )
+   cSslKey    := hb_HGetDef( hParams, "ssl_key",    "" )
+   cSslCaPath := hb_HGetDef( hParams, "ssl_capath", "" )
+   cSslCipher := hb_HGetDef( hParams, "ssl_cipher", "" )
+
+   //  Suppress the [G12] "no TLS" warn automatically when ssl_mode is set.
+   IF ! Empty( cSslMode )
+      lWarnNoTls := .F.
+   ENDIF
 
    //  bError: codeblock takes precedence over string name (positional
    //  wrapper uses the block-shortcut; config-json path uses the name).
@@ -130,7 +150,8 @@ FUNCTION WDO_InitPoolMySqlEx( cKey, hParams )
    bFactory := {| nIdx | ;
       HB_SYMBOL_UNUSED( nIdx ), ;
       _WdoMySqlPoolNew( cHost, cUser, cPwd, cDb, nPort, bError, cDllPath, cKey, cDriver, ;
-                        nReadTimeout, nConnectTimeout ) }
+                        nReadTimeout, nConnectTimeout, lWarnNoTls, lWarnEmuPrepare, ;
+                        cSslMode, cSslCa, cSslCert, cSslKey, cSslCaPath, cSslCipher ) }
 
    HIX_Dbg( "[WDO_MySqlPool] InitPoolMySqlEx[" + cKey + "]: BEGIN " + cUser + "@" + cHost + ":" + ;
             hb_NToS( nPort ) + "/" + cDb + " size=" + hb_NToS( nSize ) + ;
@@ -186,13 +207,11 @@ RETU WDO_Get( WDO_MYSQL_POOL_KEY )
 
 
 STATIC FUNCTION _WdoMySqlPoolNew( cHost, cUser, cPwd, cDb, nPort, bError, cDllPath, cKey, cDriver, ;
-                                  nReadTimeout, nConnectTimeout )
+                                  nReadTimeout, nConnectTimeout, lWarnNoTls, lWarnEmuPrepare, ;
+                                  cSslMode, cSslCa, cSslCert, cSslKey, cSslCaPath, cSslCipher )
 
-   //  Defer Open() so we can set the timeout DATAs first -- mysql_options
-   //  must be called BEFORE mysql_real_connect for the socket options to
-   //  take effect. The class default (30 s) is already sensible, but a
-   //  pool configured with read_timeout_s=NN needs the override before
-   //  the socket is created.
+   //  Defer Open() — all DATAs must be set BEFORE the call so that
+   //  mysql_options() and mysql_ssl_set() fire in the correct order.
    LOCAL oConn := WDO_MySql():New( cHost, cUser, cPwd, cDb, nPort, .F., cDllPath, cDriver )
    IF oConn != NIL
       IF HB_ISNUMERIC( nReadTimeout )
@@ -201,11 +220,25 @@ STATIC FUNCTION _WdoMySqlPoolNew( cHost, cUser, cPwd, cDb, nPort, bError, cDllPa
       IF HB_ISNUMERIC( nConnectTimeout )
          oConn:nConnectTimeout := nConnectTimeout
       ENDIF
+      IF HB_ISLOGICAL( lWarnNoTls )
+         oConn:lWarnNoTls := lWarnNoTls
+      ENDIF
+      IF HB_ISLOGICAL( lWarnEmuPrepare )
+         oConn:lWarnEmuPrepare := lWarnEmuPrepare
+      ENDIF
       IF bError != NIL
          oConn:bError := bError
       ENDIF
       IF cKey != NIL .AND. ! Empty( cKey )
          oConn:cPoolKey := Lower( cKey )
+      ENDIF
+      IF ! Empty( cSslMode )
+         oConn:cSslMode   := cSslMode
+         oConn:cSslCa     := cSslCa
+         oConn:cSslCert   := cSslCert
+         oConn:cSslKey    := cSslKey
+         oConn:cSslCaPath := cSslCaPath
+         oConn:cSslCipher := cSslCipher
       ENDIF
       oConn:Open()
    ENDIF

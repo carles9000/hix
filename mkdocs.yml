@@ -149,6 +149,7 @@ plugins:
                     - Prepared Statements: es/wdo/mysql/prepared.md
                     - Transacciones: es/wdo/mysql/transacciones.md
                     - Troubleshooting: es/wdo/mysql/troubleshooting.md
+                    - SSL/TLS: es/wdo/mysql/ssl.md
                 - PostgreSQL:
                     - Concepto y Pool: es/wdo/pg/index.md
                     - Configuración: es/wdo/pg/config.md
@@ -164,6 +165,7 @@ plugins:
                     - Transacciones: es/wdo/sqlite3/transacciones.md
                     - Cifrado: es/wdo/sqlite3/cifrado.md
                     - Troubleshooting: es/wdo/sqlite3/troubleshooting.md
+                - Benchmark: es/wdo/benchmark.md
             - API:
                 - Admin: es/api/admin.md
             - Sistema:
@@ -251,6 +253,7 @@ plugins:
                     - Prepared Statements: en/wdo/mysql/prepared.md
                     - Transactions: en/wdo/mysql/transactions.md
                     - Troubleshooting: en/wdo/mysql/troubleshooting.md
+                    - SSL/TLS: en/wdo/mysql/ssl.md
                 - PostgreSQL:
                     - Concept and Pool: en/wdo/pg/index.md
                     - Configuration: en/wdo/pg/config.md
@@ -266,6 +269,7 @@ plugins:
                     - Transactions: en/wdo/sqlite3/transactions.md
                     - Encryption: en/wdo/sqlite3/encryption.md
                     - Troubleshooting: en/wdo/sqlite3/troubleshooting.md
+                - Benchmark: en/wdo/benchmark.md
             - API:
                 - Admin: en/api/admin.md
             - System:
@@ -354,6 +358,7 @@ plugins:
                     - Prepared Statements: it/wdo/mysql/prepared.md
                     - Transazioni: it/wdo/mysql/transazioni.md
                     - Troubleshooting: it/wdo/mysql/troubleshooting.md
+                    - SSL/TLS: it/wdo/mysql/ssl.md
                 - PostgreSQL:
                     - Concetto e Pool: it/wdo/pg/index.md
                     - Configurazione: it/wdo/pg/config.md
@@ -369,6 +374,7 @@ plugins:
                     - Transazioni: it/wdo/sqlite3/transazioni.md
                     - Crittografia: it/wdo/sqlite3/crittografia.md
                     - Troubleshooting: it/wdo/sqlite3/troubleshooting.md
+                - Benchmark: it/wdo/benchmark.md
             - API:
                 - Admin: it/api/admin.md
             - Sistema:

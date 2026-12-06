@@ -56,6 +56,11 @@
 #INCLUDE "hix_logger.ch"
 #INCLUDE "hix_const.ch"
 
+// [H15] Default-off explicito: el detector permanece inactivo hasta
+// que el operador llama a `HIX_MwAnomalySetup` (opt-in explícito).
+// Se puede setupear sin activar pasando lEnabled=.F. en el 5º param,
+// o pausar temporalmente via `HIX_MwAnomalyDisable()` sin perder la
+// configuracion ni el estado de bans acumulado.
 STATIC s_lEnabled    := .F.
 STATIC s_nThreshold  := 20
 STATIC s_nWindowSec  := 60
@@ -73,11 +78,17 @@ RETURN
 // ============================================================
 // HIX_MwAnomalySetup — configure global parameters.
 // All args optional (NIL keeps current value).
-// Calling Setup enables the detector.
+//
+// [H15] Por defecto Setup habilita el detector (lEnabled=.T.).
+// Pasando .F. como 5º arg se puede setupear la configuracion sin
+// activar el detector — util para preparar params antes de un
+// `HIX_MwAnomalyEnable()` manual o para tests de regresion.
 // ============================================================
-PROCEDURE HIX_MwAnomalySetup( nThr, nWinSec, nBanSec, aTracked )
+PROCEDURE HIX_MwAnomalySetup( nThr, nWinSec, nBanSec, aTracked, lEnabled )
 
    LOCAL i, aNewTracked
+
+   hb_default( @lEnabled, .T. )
 
    // mutex ya inicializado por INIT PROCEDURE _HixAnomalyGlobalInit (B1.R5)
 
@@ -104,9 +115,26 @@ PROCEDURE HIX_MwAnomalySetup( nThr, nWinSec, nBanSec, aTracked )
    s_hBans    := { => }
    hb_mutexUnlock( s_mtxAnomaly )
 
-   s_lEnabled := .T.
+   s_lEnabled := lEnabled
 
 RETURN
+
+// ============================================================
+// [H15] HIX_MwAnomalyDisable — pausa el detector sin perder
+// configuracion ni counters. Un `HIX_MwAnomalyEnable()` posterior
+// lo retoma con el mismo estado.
+// ============================================================
+PROCEDURE HIX_MwAnomalyDisable()
+   s_lEnabled := .F.
+RETURN
+
+PROCEDURE HIX_MwAnomalyEnable()
+   s_lEnabled := .T.
+RETURN
+
+// [H15] Test hook — expone estado interno para hix_test_audit_h15.prg.
+FUNCTION HIX_MwAnomalyEnabledForTest()
+RETURN s_lEnabled
 
 // ============================================================
 // HIX_MwAnomaly — pre-check MW: reject banned IPs with 429.

@@ -218,4 +218,17 @@ HB_FUNC( _HIX_PASSWORDSALT )
       hb_retclen((const char *)salt,sizeof(salt));
    uv2_cleanse(salt,sizeof(salt));
 }
+/* A11 — OS CSPRNG bridge. n in [1,1024]. NIL if libcrypto absent. */
+HB_FUNC( _HIX_RANDBYTES )
+{
+   int n = hb_parni( 1 );
+   unsigned char * buf;
+   if( ! HB_ISNUM( 1 ) || n < 1 || n > 1024 || ! uv2_crypto_ready() )
+      return;
+   buf = ( unsigned char * ) hb_xgrab( n );
+   if( s_rand( buf, n ) == 1 )
+      hb_retclen( ( const char * ) buf, n );
+   uv2_cleanse( buf, n );
+   hb_xfree( buf );
+}
 #pragma ENDDUMP

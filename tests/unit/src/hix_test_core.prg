@@ -139,8 +139,13 @@ STATIC PROCEDURE _CoreProtocolDetect( hCtx )
    HixTU_Check( hCtx, HIX_DetectProtocol( "POST /api HTTP/1.1" ) == HIX_CONN_HTTP, ;
            "Detect: POST -> HTTP", HIX_CONN_HTTP, HIX_DetectProtocol( "POST /api HTTP/1.1" ) )
 
-   HixTU_Check( hCtx, HIX_DetectProtocol( "GET /ws HTTP/1.1" + Chr(13)+Chr(10) + "Upgrade: websocket" ) == HIX_CONN_WS, ;
-           "Detect: Upgrade websocket -> WS", HIX_CONN_WS, "" )
+   // Desde v2.5.7 (B9) el detector exige tanto Upgrade: websocket como
+   // Connection con token upgrade. Un handshake sin Connection cae a HTTP.
+   HixTU_Check( hCtx, HIX_DetectProtocol( "GET /ws HTTP/1.1" + Chr(13)+Chr(10) + ;
+                                          "Upgrade: websocket" + Chr(13)+Chr(10) + ;
+                                          "Connection: Upgrade" + Chr(13)+Chr(10) + ;
+                                          Chr(13)+Chr(10) ) == HIX_CONN_WS, ;
+           "Detect: Upgrade+Connection -> WS", HIX_CONN_WS, "" )
 
    // Desde c9158ec (v2.1.03) el detector legacy por Accept-header ya NO
    // desvía SSE al bus antiguo — todo SSE va por el router. Un request con

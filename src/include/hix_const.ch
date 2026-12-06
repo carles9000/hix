@@ -97,11 +97,15 @@
 // Defaults de red
 #define HIX_DEFAULT_HOST         "0.0.0.0"
 #define HIX_DEFAULT_PORT         80
-#define HIX_DEFAULT_PEEK_BYTES   512
+#define HIX_DEFAULT_PEEK_BYTES   2048
 #define HIX_DEFAULT_PEEK_MS      100
 #define HIX_DEFAULT_READ_MS      2000
 #define HIX_DEFAULT_PEEK_TIMEOUT HIX_DEFAULT_PEEK_MS
 #define HIX_DEFAULT_READ_TIMEOUT HIX_DEFAULT_READ_MS
+
+// [B10] Drain acotado en THixIO:Close().
+#define HIX_DRAIN_MAX_BYTES      65536
+#define HIX_DRAIN_MAX_MS         1000
 
 // Módulos de tracing
 #define HIX_MOD_APP          "app"
@@ -152,6 +156,7 @@
 #define HIX_REQ_ERR_TOOLARGE       3   // Content-Length > HIX_MAX_BODY_SIZE (A1.23)
 #define HIX_REQ_ERR_TE_UNSUPPORTED 4   // Transfer-Encoding de entrada no soportado (Claim 3 / F3)
 #define HIX_REQ_ERR_TRUNCATED      5   // cuerpo recibido < Content-Length (Claim 3 / F4)
+#define HIX_REQ_ERR_HEADERS_TOOLARGE 6 // headers > HIX_MAX_HEADER_SIZE sin CRLFCRLF (D14)
 
 // Límites de seguridad
 #define HIX_MAX_HEADER_SIZE    8192

@@ -104,6 +104,8 @@ FUNCTION LangStrings_ES()
    hLang[ 'REQ_BODY_TOO_LARGE'         ] := "Body demasiado grande: {1}"
    hLang[ 'REQ_JSON_INVALID'           ] := "JsonBody: JSON invalido -- {1}"
    hLang[ 'REQ_BODY_TRUNCATED'         ] := "Body de la peticion truncado: leidos {1} de {2} bytes -- cerrando keep-alive"
+   hLang[ 'REQ_BODY_TRUNCATED_HTTP'    ] := "Body de la peticion truncado"
+   hLang[ 'REQ_HEADERS_TOOLARGE_HTTP'  ] := "Headers de la peticion demasiado grandes"
    hLang[ 'REQ_TE_UNSUPPORTED'         ] := "Transfer-Encoding no soportado"
    hLang[ 'REQ_DUP_CONTENT_LENGTH'     ] := "Header Content-Length duplicado rechazado"
    hLang[ 'REQ_INVALID_CONTENT_LENGTH' ] := "Valor Content-Length invalido: {1}"
@@ -143,6 +145,8 @@ FUNCTION LangStrings_ES()
    hLang[ 'ADMIN_ERR_PASSWORD_SHORT'     ] := "La contrasena debe tener al menos 6 caracteres"
    hLang[ 'ADMIN_ERR_PASSWORD_MISMATCH'  ] := "Las contrasenas no coinciden"
    hLang[ 'ADMIN_ERR_ALREADY_CONFIGURED' ] := "Admin ya configurado. Usa /hix-login, o borra la seccion admin en hix.json para resetear."
+   hLang[ 'ADMIN_ERR_LOCKED'             ] := "Demasiados intentos fallidos. Prueba de nuevo mas tarde."
+   hLang[ 'ADMIN_ERR_CSRF'               ] := "Token de seguridad ausente o caducado. Vuelve a intentarlo."
 
    // ---- WDO / MySQL ----
    hLang[ 'WDO_LOG_POOL_INIT_FAIL'      ] := "WDO_Pool[{1}] Init: conexion #{2} fallo al abrir{3}"
@@ -179,5 +183,6 @@ FUNCTION LangStrings_ES()
    hLang[ 'WDO_ERR_SQLITE_STEP'              ] := "SQLite3 Step: {1}"
    hLang[ 'WDO_ERR_SQLITE_BIND'              ] := "SQLite3 Bind: {1}"
    hLang[ 'WDO_ERR_SQLITE_TRANSACTION_ABORT' ] := "SQLite3 Transaccion abortada: {1}"
+   hLang[ 'WDO_ERR_MULTI_STMT_FORBIDDEN'     ] := "SQL multi-statement rechazado: {1}"
 
 RETURN hLang

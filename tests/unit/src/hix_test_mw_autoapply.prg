@@ -106,8 +106,10 @@ STATIC PROCEDURE _MwCaseFull( hCtx )
    hJwt := HIX_MwJwtConfig()
    HixTU_Check( hCtx, hJwt[ "exp" ] == 900, ;
       "MwAutoApply: jwt.exp", "900", hb_NToS( hJwt[ "exp" ] ) )
-   HixTU_Check( hCtx, hJwt[ "key" ] == "T3st-JwT-Key", ;
-      "MwAutoApply: jwt.key", "T3st-JwT-Key", hJwt[ "key" ] )
+   // [C2] HIX_MwJwtConfig ya no expone la clave en claro — leemos el
+   // valor cargado directamente del store para verificar el autoapply.
+   HixTU_Check( hCtx, HIX_KeyGet( "jwt", "" ) == "T3st-JwT-Key", ;
+      "MwAutoApply: jwt.key", "T3st-JwT-Key", HIX_KeyGet( "jwt", "" ) )
 
 RETURN
 
@@ -133,8 +135,8 @@ STATIC PROCEDURE _MwCaseJwtKeyRef( hCtx )
    HIX_LoadMiddleware()
 
    hJwt := HIX_MwJwtConfig()
-   HixTU_Check( hCtx, hJwt[ "key" ] == "RefResolved-XYZ", ;
-      "MwAutoApply: jwt.key_ref resolved", "RefResolved-XYZ", hJwt[ "key" ] )
+   HixTU_Check( hCtx, HIX_KeyGet( "jwt", "" ) == "RefResolved-XYZ", ;
+      "MwAutoApply: jwt.key_ref resolved", "RefResolved-XYZ", HIX_KeyGet( "jwt", "" ) )
    HixTU_Check( hCtx, hJwt[ "exp" ] == 1800, ;
       "MwAutoApply: jwt.exp after key_ref", "1800", hb_NToS( hJwt[ "exp" ] ) )
 

@@ -111,12 +111,12 @@ FUNCTION HIX_InitPoolsFromConfig( lAbortOnFail )
       hResult[ cKey ] := lOk
 
       IF ! lOk .AND. lAbortOnFail
-         OutStd( "==> Fatal: database pool '" + cKey + "' (driver=" + cDriver + ;
-                 ") failed to initialize. Server cannot start." + hb_eol() )
-         OutStd( "Press any key to exit..." + hb_eol() )
-         Inkey( 0 )
-         ErrorLevel( 1 )
-         QUIT
+         //  [G17] WDO_AbortStartup gates the Inkey(0) on hb_FIsDevice(stdin)
+         //  + HIX_NO_WAIT_KEY env, so services/Docker/CI exit with code 1
+         //  instead of hanging on a key wait that will never arrive.
+         WDO_AbortStartup( ;
+            "==> Fatal: database pool '" + cKey + "' (driver=" + cDriver + ;
+            ") failed to initialize. Server cannot start." )
       ENDIF
 
    NEXT

@@ -39,13 +39,30 @@
 STATIC s_hPools := NIL
 STATIC s_mtxMgr := NIL
 
+//  [G9] Thread-local map of locked pools: cPoolName → mtx handle.
+//  HIX_PoolLock caches the mtx here so HIX_PoolUnlock can release
+//  it even if another thread Destroyed the pool while we held it.
+THREAD STATIC t_hHeld := NIL
+
 
 // ============================================================
-// _PoolMgrInit -- lazy bootstrap of the pool manager.
-// In practice HIX_PoolCreate is called from UserInit() before
-// any worker thread starts, so this never races.
+// _HixDataPoolBoot -- [G9] init-once. INIT PROCEDUREs are run
+// serially before Main() so s_mtxMgr/s_hPools can never race.
+// Keeping _PoolMgrInit() below as a no-op for callers that
+// pre-dated this change (idempotent + cheap).
 // ============================================================
+INIT PROCEDURE _HixDataPoolBoot()
+   s_hPools := { => }
+   s_mtxMgr := hb_mutexCreate()
+RETURN
+
+
 STATIC PROCEDURE _PoolMgrInit()
+   //  [G9] Defense in depth: if the INIT didn't run (e.g. the
+   //  module is called before INIT ordering completes in a
+   //  dynamic .hrb load), create the mutex once. hb_mutexCreate
+   //  itself is thread-safe to call; the race window on the first
+   //  assignment is harmless since we only read/write pointers.
    IF s_mtxMgr == NIL
       s_hPools := { => }
       s_mtxMgr := hb_mutexCreate()
@@ -74,16 +91,37 @@ RETURN NIL
 
 // ============================================================
 // HIX_PoolDestroy -- remove a named pool and release resources.
+// [G9] Two-phase:
+//   1. Under s_mtxMgr: remove from map and capture mtx ref.
+//      New callers of _PoolEntry(cName) now throw 'not found'.
+//   2. Release s_mtxMgr, then lock+unlock the captured mtx to
+//      drain any in-flight atomic op / batch. The caller that
+//      still holds the pool mtx (via HIX_PoolLock + Raw ops)
+//      finishes its work on the now-orphaned hash before we
+//      return. The orphan is GC'd when no references remain.
 // ============================================================
 FUNCTION HIX_PoolDestroy( cName )
+
+   LOCAL hPool
+   LOCAL mtx := NIL
 
    _PoolMgrInit()
 
    hb_mutexLock( s_mtxMgr )
-   IF hb_HHasKey( s_hPools, cName )
+   hPool := hb_HGetDef( s_hPools, cName, NIL )
+   IF hPool != NIL
       hb_HDel( s_hPools, cName )
+      mtx := hPool[ "mtx" ]
    ENDIF
    hb_mutexUnlock( s_mtxMgr )
+
+   IF mtx != NIL
+      //  Drain: wait for any in-flight operation/batch to finish.
+      //  Nothing new can enter (pool is already off the map), so
+      //  this acquire is bounded by the worst in-flight caller.
+      hb_mutexLock( mtx )
+      hb_mutexUnlock( mtx )
+   ENDIF
 
 RETURN NIL
 
@@ -195,12 +233,20 @@ RETURN nSize
 // ============================================================
 FUNCTION HIX_PoolLock( cName, nTimeoutSec )
 
+   LOCAL mtx := _PoolEntry( cName )[ "mtx" ]
    LOCAL lOk
 
    hb_default( @nTimeoutSec, 30 )
-   lOk := hb_mutexLock( _PoolEntry( cName )[ "mtx" ], nTimeoutSec )
+   lOk := hb_mutexLock( mtx, nTimeoutSec )
 
-   IF ! lOk
+   IF lOk
+      //  [G9] Cache the mtx thread-locally so Unlock works even
+      //  if another thread Destroys the pool while we hold it.
+      IF t_hHeld == NIL
+         t_hHeld := { => }
+      ENDIF
+      t_hHeld[ cName ] := mtx
+   ELSE
       le( "HIX_PoolLock: timeout (" + hb_NToS( nTimeoutSec ) + "s) en pool '" + hb_CStr( cName ) + "'" )
    ENDIF
 
@@ -208,7 +254,19 @@ RETURN lOk
 
 
 FUNCTION HIX_PoolUnlock( cName )
-   hb_mutexUnlock( _PoolEntry( cName )[ "mtx" ] )
+
+   LOCAL mtx
+
+   //  [G9] Prefer the thread-local cache (survives concurrent Destroy).
+   IF t_hHeld != NIL .AND. hb_HHasKey( t_hHeld, cName )
+      mtx := t_hHeld[ cName ]
+      hb_HDel( t_hHeld, cName )
+   ELSE
+      mtx := _PoolEntry( cName )[ "mtx" ]
+   ENDIF
+
+   hb_mutexUnlock( mtx )
+
 RETURN NIL
 
 

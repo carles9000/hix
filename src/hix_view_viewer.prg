@@ -262,10 +262,10 @@ METHOD Render( ... ) CLASS Hix_View_Viewer
 
          IF file( ::cFile )
 
-            aInfoFile   := directory( ::cFile )[ 1 ]
-            aInfoCached  := directory( ::cFileCached )[ 1 ]
-
-            lUpdated   := dtos( aInfoCached[ F_DATE ] ) +  aInfoCached[ F_TIME ] < dtos( aInfoFile[ F_DATE ] ) +  aInfoFile[ F_TIME ]
+            // [F1] Content-hash: el mtime del source puede coincidir
+            // aunque el contenido haya cambiado (clones git, touch -r,
+            // workflows CI). El sidecar `.sha1` es la fuente de verdad.
+            lUpdated := _HixViewCacheStale( ::cFileCached, ::cFile )
 
             IF lUpdated
 
@@ -688,7 +688,11 @@ METHOD Post_Compile() CLASS Hix_View_Viewer
 
    IF ::lCache
 
-      hb_memowrit( ::cFileCached, ::oHrb )
+      // [F1] tmp + rename atomico: dos workers compilando la misma
+      // vista a la vez (o un crash a mitad de escritura) no pueden
+      // dejar un .hrb truncado en disco. Ademas escribe sidecar
+      // `.sha1` con el hash del source para invalidar por contenido.
+      _HixViewCacheWrite( ::cFileCached, ::oHrb, ::cFile )
       ::_t( 'Transpiled was cached to ' + ::cFileCached )
 
    ENDIF
@@ -966,7 +970,12 @@ METHOD InitPaths() CLASS Hix_View_Viewer
 
    ENDIF
 
-   ::cFileCached   := ::cPathCachedFile + ::cFileNoExt + '.hrb'
+// [F10] Incluir hash del path absoluto en el filename para evitar
+// colisiones por basename cuando cPathViewRelative queda vacio
+// (prefix mismatch) o cuando dos monturas distintas llegan con el
+// mismo basename. 8 chars hex = 32 bits = suficiente anti-colision.
+   ::cFileCached   := ::cPathCachedFile + ::cFileNoExt + "_" + ;
+                        Left( hb_SHA1( Lower( ::cFile ) ), 8 ) + '.hrb'
 
 
    ::_t( 'Root: ' + HIX_GetRoot() )
@@ -1115,5 +1124,93 @@ FUNCTION HIX_DbgError( o )
    _t( cLog )
 
    RETU NIL
+
+// ------------------------------------------------------------------- //
+// [F1] Disk cache helpers — content-hash key + tmp+rename atomico.
+//
+//   Antes el cache usaba el mtime del source; un touch -r o un clone
+//   git podia dejar el .hrb desfasado respecto al .view.html. Ahora
+//   un sidecar `.sha1` persiste el hash del source raw: si no coincide,
+//   recompilamos.
+//
+//   Antes el write era un `hb_MemoWrit` directo: crash o concurrencia
+//   podian dejar un .hrb truncado y envenenar la cache. Ahora se
+//   escribe un `.tmp` + rename atomico (y solo si todo va bien se
+//   publica el sidecar).
+// ------------------------------------------------------------------- //
+STATIC FUNCTION _HixViewCacheStale( cCached, cSource )
+
+   LOCAL cHash, cStoredHash, cSidecar
+
+   IF ! File( cSource )
+      RETURN .F.
+   ENDIF
+
+   cSidecar := cCached + ".sha1"
+
+   IF ! File( cSidecar )
+      RETURN .T.
+   ENDIF
+
+   cHash       := hb_SHA1( hb_MemoRead( cSource ) )
+   cStoredHash := hb_MemoRead( cSidecar )
+
+RETURN cHash != cStoredHash
+
+// ------------------------------------------------------------------- //
+STATIC FUNCTION _HixViewCacheWrite( cCached, cHrb, cSource )
+
+   LOCAL cTmpHrb, cTmpHash, cHash, cSidecar, cSuffix
+
+   IF File( cSource )
+      cHash := hb_SHA1( hb_MemoRead( cSource ) )
+   ELSE
+      cHash := hb_SHA1( cHrb )
+   ENDIF
+
+   cSuffix  := "." + hb_NToS( hb_threadSelf() ) + "." + ;
+               hb_NToS( Int( hb_MilliSeconds() ) ) + ".tmp"
+   cTmpHrb  := cCached + cSuffix
+   cSidecar := cCached + ".sha1"
+   cTmpHash := cSidecar + cSuffix
+
+   IF ! hb_MemoWrit( cTmpHrb, cHrb )
+      RETURN .F.
+   ENDIF
+
+   IF ! hb_MemoWrit( cTmpHash, cHash )
+      FErase( cTmpHrb )
+      RETURN .F.
+   ENDIF
+
+   // FRename falla en Windows si destination existe. Borrar primero.
+   // El worst-case entre el FErase y el FRename es una lectura que
+   // encuentra el fichero ausente → el render re-compila. No hay
+   // ventana para leer bytes truncados porque el tmp ya tiene el
+   // contenido completo; el rename es atomico a nivel NTFS.
+   FErase( cCached )
+   FErase( cSidecar )
+
+   IF FRename( cTmpHrb, cCached ) != 0
+      FErase( cTmpHrb )
+      FErase( cTmpHash )
+      RETURN .F.
+   ENDIF
+
+   IF FRename( cTmpHash, cSidecar ) != 0
+      FErase( cTmpHash )
+      RETURN .F.
+   ENDIF
+
+RETURN .T.
+
+// ------------------------------------------------------------------- //
+// Test hooks — exponen los STATIC para hix_test_audit_f1.prg.
+// ------------------------------------------------------------------- //
+FUNCTION HIX_ViewCacheStale( cCached, cSource )
+RETURN _HixViewCacheStale( cCached, cSource )
+
+FUNCTION HIX_ViewCacheWrite( cCached, cHrb, cSource )
+RETURN _HixViewCacheWrite( cCached, cHrb, cSource )
 
 // ------------------------------------------------------------------- //

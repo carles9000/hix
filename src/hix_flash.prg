@@ -51,8 +51,9 @@ METHOD New( cFormId ) CLASS TFlash
 
    ::oSess   := USession()
    ::lDirty  := .F.
+   // [H13] Entropía del formId: OS CSPRNG (HIX_EntropyChunk → RAND_bytes).
    ::cFormId := IF( ! Empty( cFormId ), cFormId, ;
-      hb_MD5( hb_ntos( Int( hb_TToSec( hb_DateTime() ) ) ) + hb_ntos( hb_Random() ) ) )
+      hb_MD5( hb_ntos( Int( hb_TToSec( hb_DateTime() ) ) ) + HIX_EntropyChunk() ) )
 
    // Carga el bag completo de _flash una sola vez
    hFlash := ::oSess:Get( FLASH_SESSION_KEY )

@@ -49,11 +49,20 @@
 #INCLUDE "hix_logger.ch"
 #INCLUDE "hix_const.ch"
 
-STATIC s_hApiKeys := { => }
+// [H4] Las keys se guardan hasheadas con SHA-256: un memory dump del
+// proceso no revela las keys originales. La comparacion en request-time
+// usa `HIX_ConstantEq` iterando TODAS las entradas (sin cortocircuito)
+// para evitar que un atacante pueda inferir keys por timing — con un
+// hash-set pequeno (service-to-service suele tener <10 keys), el coste
+// extra es despreciable.
+STATIC s_hApiKeys := { => }    // { sha256(key) => .T. }
 
 // ============================================================
 // HIX_MwApiKeySetup — set allowed keys from an array.
 // Replaces the current key set. Call before oSrv:Start().
+//
+// [H4] Las keys se almacenan como SHA-256(key) hex; no se guarda
+// el plaintext. Rotar = llamar Setup de nuevo.
 // ============================================================
 PROCEDURE HIX_MwApiKeySetup( aKeys )
 
@@ -65,7 +74,9 @@ PROCEDURE HIX_MwApiKeySetup( aKeys )
 
       FOR EACH cKey IN aKeys
 
-         s_hApiKeys[ cKey ] := .T.
+         IF ! Empty( cKey )
+            s_hApiKeys[ _HixApiKeyHash( cKey ) ] := .T.
+         ENDIF
 
       NEXT
 
@@ -91,7 +102,9 @@ FUNCTION HIX_MwApiKeyFactory( aKeys )
 
       FOR EACH cKey IN aKeys
 
-         hKeys[ cKey ] := .T.
+         IF ! Empty( cKey )
+            hKeys[ _HixApiKeyHash( cKey ) ] := .T.
+         ENDIF
 
       NEXT
 
@@ -99,13 +112,44 @@ FUNCTION HIX_MwApiKeyFactory( aKeys )
 
 RETURN {| oCtx | _HixMwApiKeyRun( oCtx, hKeys ) }
 
-// ---- private helper ----
+// ============================================================
+// [H4] Test hooks — para hix_test_audit_h4.prg.
+// ============================================================
+FUNCTION HIX_MwApiKeyHashForTest( cKey )
+RETURN _HixApiKeyHash( cKey )
+
+FUNCTION HIX_MwApiKeyStoreForTest()
+RETURN s_hApiKeys
+
+// ---- private helpers ----
+
+STATIC FUNCTION _HixApiKeyHash( cKey )
+RETURN hb_SHA256( cKey )
+
+// [H4] Timing-safe lookup: compara el hash entrante contra TODOS los
+// hashes almacenados usando HIX_ConstantEq, sin cortar al primer match.
+// Esto neutraliza un timing oracle que pudiera deducir partes de la key.
+STATIC FUNCTION _HixApiKeyMatches( hKeys, cKey )
+
+   LOCAL cHashIn, cHashStored
+   LOCAL lFound := .F.
+
+   IF Empty( cKey ) ; RETURN .F. ; ENDIF
+   cHashIn := _HixApiKeyHash( cKey )
+
+   FOR EACH cHashStored IN hb_HKeys( hKeys )
+      IF HIX_ConstantEq( cHashStored, cHashIn )
+         lFound := .T.
+      ENDIF
+   NEXT
+
+RETURN lFound
 
 STATIC FUNCTION _HixMwApiKeyRun( oCtx, hKeys )
 
    LOCAL cKey := oCtx:oReq:Header( "x-api-key", "" )
 
-   IF Empty( cKey ) .OR. ! hb_HHasKey( hKeys, cKey )
+   IF ! _HixApiKeyMatches( hKeys, cKey )
 
       HIX_HttpError( oCtx:oReq, 401 )
       oCtx:lHandled := .T.
@@ -113,6 +157,10 @@ STATIC FUNCTION _HixMwApiKeyRun( oCtx, hKeys )
 
    ENDIF
 
-   oCtx:hData[ "api_key" ] := cKey
+   // [H4] Nunca guardamos la key plaintext en hData — downstream solo ve
+   // el hash para logs/metrics. Los primeros 12 chars del hash sirven como
+   // identificador compacto que no revela la key original.
+   oCtx:hData[ "api_key_hash" ]   := _HixApiKeyHash( cKey )
+   oCtx:hData[ "api_key_prefix" ] := Left( oCtx:hData[ "api_key_hash" ], 12 )
 
 RETURN .T.

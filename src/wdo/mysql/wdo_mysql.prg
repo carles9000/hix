@@ -33,6 +33,17 @@
 #define MYSQL_OPT_READ_TIMEOUT     11
 #define MYSQL_OPT_WRITE_TIMEOUT    12
 
+//  SSL/TLS mode — enum 41 is stable across MySQL 5.7.11+, 8.x and
+//  MariaDB Connector/C 3.1+. On older MariaDB C/C the mysql_options()
+//  call returns non-zero (unknown option); we ignore the return because
+//  mysql_ssl_set() alone is sufficient to enable SSL on those builds.
+#define MYSQL_OPT_SSL_MODE         41
+#define SSL_MODE_DISABLED          1
+#define SSL_MODE_PREFERRED         2
+#define SSL_MODE_REQUIRED          3
+#define SSL_MODE_VERIFY_CA         4
+#define SSL_MODE_VERIFY_IDENTITY   5
+
 STATIC snOpen  := 0
 STATIC soMutex
 STATIC sl_PoolGuardWarn := .T.
@@ -41,6 +52,17 @@ STATIC sl_PoolGuardWarn := .T.
 //  "host:port" so a pool init with N failing conns prints once.
 STATIC s_hDownReported := NIL
 STATIC s_mtxDown
+
+//  [G12] Dedupe del WARN "no TLS". Keyed by "user@host:port/db" para
+//  que un pool con N conns imprima un solo aviso por destino.
+STATIC s_hWdoMySqlTlsWarned
+STATIC s_mtxWdoMySqlTlsWarned
+
+//  [G5] Dedupe del WARN "Prepare emulado no binario". Keyed by cPoolKey
+//  ("-" si fuera de pool) para que un worker que hace 10.000 Prepare()
+//  sobre la misma conn vea UN solo aviso por pool.
+STATIC s_hWdoMySqlEmuPrepareWarned
+STATIC s_mtxWdoMySqlEmuPrepareWarned
 
 //  Guard per-OS-thread: libmysql requires mysql_thread_init() on every
 //  thread before any mysql_* call. Pool conns are created on main (init
@@ -53,6 +75,10 @@ INIT PROCEDURE _WDO_MySqlInit()
    soMutex        := hb_mutexCreate()
    s_mtxDown      := hb_mutexCreate()
    s_hDownReported := {=>}
+   s_mtxWdoMySqlTlsWarned        := hb_mutexCreate()
+   s_hWdoMySqlTlsWarned          := {=>}
+   s_mtxWdoMySqlEmuPrepareWarned := hb_mutexCreate()
+   s_hWdoMySqlEmuPrepareWarned   := {=>}
 RETURN
 
 //	-------------------------------------------------------  //
@@ -99,6 +125,11 @@ CLASS WDO_MySql FROM WDO
    DATA cPoolKey                       INIT "-"   // pool registry key ("mysql", "analytics", ...) — "-" if outside pool
    DATA nStmtSeq                       INIT 0     // monotonic counter for unique PREPARE names
 
+   //  [G15] Stmts vivos. Release() los Free() antes de devolver la
+   //  conn al pool para evitar que un destructor tardío de WDO_MySqlStmt
+   //  dispare mysql_stmt_close sobre una conn ya reasignada.
+   DATA aLiveStmts                     INIT {}
+
    DATA cDllPath                       INIT NIL   // explicit override (New() 7th param)
    DATA cDllSource                     INIT ''    // "override" | "WDO_LIB_MYSQL" | "WDO_PATH_MYSQL" | "default"
 
@@ -113,6 +144,26 @@ CLASS WDO_MySql FROM WDO
    //  Connect-phase socket timeout (seconds). Separate from the TCP preflight
    //  that already short-circuits "server not running" cases.
    DATA nConnectTimeout                INIT 10
+
+   //  [G12] WARN when connection is plain TCP. Automatically suppressed
+   //  when cSslMode is non-empty. Silence manually via lWarnNoTls:=.F.
+   //  or pool param warn_no_tls=.F.
+   DATA lWarnNoTls                     INIT .T.
+
+   //  SSL/TLS. cSslMode values: "prefer", "require", "verify-ca",
+   //  "verify-full". Empty = plain TCP. Applied in Open() before connect.
+   DATA cSslMode                       INIT ''
+   DATA cSslCa                         INIT ''
+   DATA cSslCert                       INIT ''
+   DATA cSslKey                        INIT ''
+   DATA cSslCaPath                     INIT ''
+   DATA cSslCipher                     INIT ''
+
+   //  [G5] Emite WARN la primera vez que Prepare() se usa en esta conn:
+   //  el PREPARE emulado traduce :name → ? y escapa via wdo_addslashes,
+   //  que NO es binary-safe (BLOBs con NUL bytes se truncan). PrepareBin
+   //  es la ruta binaria nativa recomendada. Dedupe por cPoolKey.
+   DATA lWarnEmuPrepare                INIT .T.
 
    CLASSDATA lUtf8                     INIT .F.
 
@@ -158,6 +209,7 @@ CLASS WDO_MySql FROM WDO
    METHOD mysql_init()
    METHOD mysql_close()
    METHOD mysql_options( nOption, nValue )
+   METHOD mysql_ssl_set( cKey, cCert, cCa, cCaPath, cCipher )
    METHOD mysql_real_connect( cServer, cUser, cPwd, cDb, nPort )
    METHOD mysql_error()
    METHOD mysql_query( cQuery )
@@ -332,6 +384,20 @@ METHOD Open() CLASS WDO_MySql
       ::mysql_options( MYSQL_OPT_CONNECT_TIMEOUT, ::nConnectTimeout )
    ENDIF
 
+   //  SSL/TLS: register cert paths + set enforcement mode BEFORE connect.
+   //  mysql_ssl_set() is only called when at least one path is non-empty:
+   //  calling it with all-empty strings triggers "Unable to get certificate
+   //  from ''" on some libmysql 8.x builds even though it should be a no-op.
+   //  MYSQL_OPT_SSL_MODE alone is sufficient for ssl_mode=require.
+   IF ! Empty( ::cSslMode )
+      IF ! Empty( ::cSslKey ) .OR. ! Empty( ::cSslCert ) .OR. ;
+         ! Empty( ::cSslCa )  .OR. ! Empty( ::cSslCaPath )
+         ::mysql_ssl_set( ::cSslKey, ::cSslCert, ::cSslCa, ::cSslCaPath, ::cSslCipher )
+      ENDIF
+      ::mysql_options( MYSQL_OPT_SSL_MODE, _WdoMySqlSslModeValue( ::cSslMode ) )
+      ::lWarnNoTls := .F.
+   ENDIF
+
    //  On Linux, mysql_real_connect("localhost",...) uses Unix socket instead
    //  of TCP -- same trap the TCP preflight already avoids. Always force TCP
    //  by remapping "localhost" to "127.0.0.1" before the C call.
@@ -360,6 +426,12 @@ METHOD Open() CLASS WDO_MySql
    //  are idempotent across pool connections.
    WDO_InfoRegister( "RDBMS " + ::cDllType + " Server", ::mysql_get_server_info() )
    WDO_InfoRegister( "RDBMS " + ::cDllType + " Client", ::cDllType + " " + ::mysql_get_client_info() )
+
+   //  [G12] WARN if the connection is plain TCP. Suppressed when cSslMode
+   //  is non-empty (the SSL block above already set lWarnNoTls=.F.).
+   IF ::lWarnNoTls
+      _WdoMySqlWarnNoTlsOnce( ::cServer, ::nPort, ::cUserName, ::cDatabase )
+   ENDIF
 
 RETU NIL
 
@@ -501,7 +573,7 @@ METHOD Query( cSql ) CLASS WDO_MySql
       RETU NIL
    ENDIF
 
-   IF( ::lLog, _d( 'WDO ' + cSql ), NIL )
+   IF( ::lLog, _d( 'WDO ' + WDO_MaskSqlLiterals( cSql ) ), NIL )
 
    nT0  := hb_MilliSeconds()
    nRet := ::mysql_query( cSql )
@@ -559,6 +631,13 @@ METHOD Prepare( cSql ) CLASS WDO_MySql
       RETU NIL
    ENDIF
 
+   //  [G5] WARN la primera vez que esta conn usa el PREPARE emulado.
+   //  wdo_addslashes no es binary-safe → prefer PrepareBin( cSql ) para
+   //  SQL con BLOBs o bytes arbitrarios.
+   IF ::lWarnEmuPrepare
+      _WdoMySqlWarnEmuPrepareOnce( ::cPoolKey )
+   ENDIF
+
    //  1) Escanear cSql: reemplazar :name por ? y contar totales.
    cSqlServer := _HixWdoPrepareScan( cSql, @nParamCount, @hParamMap )
 
@@ -571,7 +650,7 @@ METHOD Prepare( cSql ) CLASS WDO_MySql
    cPrepSql := "PREPARE " + cStmtName + " FROM '" + ;
                wdo_addslashes( cSqlServer ) + "'"
 
-   IF( ::lLog, _d( 'WDO PREPARE ' + cSql ), NIL )
+   IF( ::lLog, _d( 'WDO PREPARE ' + WDO_MaskSqlLiterals( cSql ) ), NIL )
 
    nT0 := hb_MilliSeconds()
 
@@ -599,6 +678,10 @@ METHOD Prepare( cSql ) CLASS WDO_MySql
    oStmt:hParamMap    := hParamMap
    oStmt:aParams      := Array( nParamCount )
 
+   //  [G15] Registrar stmt vivo para Release() → Free() antes de
+   //  devolver la conn al pool.
+   AAdd( ::aLiveStmts, oStmt )
+
    ::tLastUsed := hb_DateTime()
 
 RETU oStmt
@@ -616,13 +699,24 @@ RETU oStmt
 //	-------------------------------------------------------  //
 METHOD PrepareBin( cSql, lBinary ) CLASS WDO_MySql
 
+   LOCAL oStmtBin
+
    hb_default( @lBinary, .T. )
 
    IF ! lBinary
       RETU ::Prepare( cSql )
    ENDIF
 
-RETU WDO_MySqlStmtBin():New( SELF, cSql )
+   oStmtBin := WDO_MySqlStmtBin():New( SELF, cSql )
+
+   //  [G15] Registrar stmts binarios. New() devuelve el objeto incluso
+   //  si lError=.T.; aLiveStmts lo trackea igual — Free() es idempotente
+   //  via ::lFreed.
+   IF oStmtBin != NIL
+      AAdd( ::aLiveStmts, oStmtBin )
+   ENDIF
+
+RETU oStmtBin
 
 //	-------------------------------------------------------  //
 //  Scanner de placeholders para Prepare. Convierte `:name`
@@ -839,6 +933,7 @@ RETU .T.
 METHOD Transaction( bCode ) CLASS WDO_MySql
 
    LOCAL uRet, oErr
+   LOCAL lCommitFail := .F.
 
    IF ! ::BeginTrans()
       RETU NIL
@@ -846,11 +941,21 @@ METHOD Transaction( bCode ) CLASS WDO_MySql
 
    TRY
       uRet := Eval( bCode, SELF )
-      ::Commit()
+      IF ! ::Commit()
+         //  G3: COMMIT failed (server-side). ::Commit already called
+         //  SetError + flipped lInTrans=.F. — defensive Rollback is a no-op
+         //  but keeps symmetric shape with the CATCH branch.
+         ::Rollback()
+         lCommitFail := .T.
+      ENDIF
    CATCH oErr
       ::Rollback()
       Break( oErr )
    END
+
+   IF lCommitFail
+      RETU NIL
+   ENDIF
 
 RETU uRet
 
@@ -940,6 +1045,27 @@ RETU hb_DynCall( { "mysql_options", ::pLib, ;
                     hb_bitOr( HB_DYN_CTYPE_INT, ::nSysCallConv ), ::nSysLong, ;
                     HB_DYN_CTYPE_INT, HB_DYN_CTYPE_CHAR_UNSIGNED_PTR }, ;
                   ::hMySql, nOption, cBuf )
+
+//	-------------------------------------------------------  //
+//  int mysql_ssl_set(MYSQL *, key, cert, ca, capath, cipher)
+//  MySQL distinguishes NULL (unused) from "" (empty path → error loading
+//  cert). HB_DYN_CTYPE_CHAR_PTR passes NIL as NULL and a string as the
+//  raw char *. Convert empty strings to NIL so unused slots are NULL.
+//  Called BEFORE mysql_real_connect.
+
+METHOD mysql_ssl_set( cKey, cCert, cCa, cCaPath, cCipher ) CLASS WDO_MySql
+
+   IF Empty( cKey    ) ; cKey    := NIL ; ENDIF
+   IF Empty( cCert   ) ; cCert   := NIL ; ENDIF
+   IF Empty( cCa     ) ; cCa     := NIL ; ENDIF
+   IF Empty( cCaPath ) ; cCaPath := NIL ; ENDIF
+   IF Empty( cCipher ) ; cCipher := NIL ; ENDIF
+
+RETU hb_DynCall( { "mysql_ssl_set", ::pLib, ;
+                    hb_bitOr( HB_DYN_CTYPE_INT, ::nSysCallConv ), ::nSysLong, ;
+                    HB_DYN_CTYPE_CHAR_PTR, HB_DYN_CTYPE_CHAR_PTR, HB_DYN_CTYPE_CHAR_PTR, ;
+                    HB_DYN_CTYPE_CHAR_PTR, HB_DYN_CTYPE_CHAR_PTR }, ;
+                  ::hMySql, cKey, cCert, cCa, cCaPath, cCipher )
 
 //	-------------------------------------------------------  //
 
@@ -1463,9 +1589,11 @@ RETU lOk
 //  _WdoMySqlReportDown( cHost, nPort )
 //
 //  Prints "==> Error: Mysql not running" to stdout once per host:port.
-//  Protected by s_mtxDown. Reset externally if the pool needs to re-arm
-//  the warning (not exposed yet — add a WDO_MySqlReportReset() if ever
-//  needed).
+//  Protected by s_mtxDown. Does NOT abort the process — the caller
+//  returns with ::lConnect=.F. and WDO_InitPoolsFromConfig honors
+//  abort_on_fail. Same semantics as _WdoPgReportDown. Reset externally
+//  if the pool needs to re-arm the warning (not exposed yet — add a
+//  WDO_MySqlReportReset() if ever needed).
 //	-------------------------------------------------------  //
 
 STATIC FUNCTION _WdoMySqlReportDown( cHost, nPort )
@@ -1482,10 +1610,6 @@ STATIC FUNCTION _WdoMySqlReportDown( cHost, nPort )
 
    IF lFirst
       OutStd( "==> Error: Mysql not running (" + cKey + ")" + hb_eol() )
-      OutStd( "Press any key to exit..." + hb_eol() )
-      Inkey( 0 )
-      ErrorLevel( 1 )
-      QUIT
    ENDIF
 
 RETU NIL
@@ -1514,11 +1638,93 @@ STATIC FUNCTION _WdoMySqlReportDllFail( cDll, cReason, cDllType )
    hb_mutexUnlock( s_mtxDown )
 
    IF lFirst
-      OutStd( "==> Error: Cannot load " + cDllType + " DLL" + hb_eol() )
-      OutStd( "Press any key to continue..." + hb_eol() )
+      OutStd( "==> Error: Cannot load " + cDllType + " DLL (" + cDll + ": " + cReason + ")" + hb_eol() )
    ENDIF
 
 RETU NIL
+
+//	-------------------------------------------------------  //
+//  _WdoMySqlWarnNoTlsOnce( cHost, nPort, cUser, cDb )
+//
+//  [G12] Emits one WARN per destination when the driver opens a
+//  plain TCP connection (cSslMode not set). Deduped under
+//  s_mtxWdoMySqlTlsWarned.
+//	-------------------------------------------------------  //
+
+STATIC PROCEDURE _WdoMySqlWarnNoTlsOnce( cHost, nPort, cUser, cDb )
+
+   LOCAL cKey   := AllTrim( cUser ) + "@" + AllTrim( cHost ) + ;
+                   ":" + hb_NToS( iif( Empty( nPort ), 3306, nPort ) ) + ;
+                   "/" + AllTrim( cDb )
+   LOCAL lFirst := .F.
+
+   hb_mutexLock( s_mtxWdoMySqlTlsWarned )
+   IF ! hb_HHasKey( s_hWdoMySqlTlsWarned, cKey )
+      s_hWdoMySqlTlsWarned[ cKey ] := .T.
+      lFirst := .T.
+   ENDIF
+   hb_mutexUnlock( s_mtxWdoMySqlTlsWarned )
+
+   IF lFirst
+      _d( "WDO_MySql: connection to " + cKey + " is NOT TLS-enforced" + ;
+          " (cSslMode not set). Set cSslMode='require' or lWarnNoTls:=.F. to silence." )
+   ENDIF
+
+RETU
+
+//	-------------------------------------------------------  //
+//  _WdoMySqlWarnEmuPrepareOnce( cPoolKey )
+//
+//  [G5] Emits one WARN per pool the first time Prepare() is called
+//  on any conn of that pool. The text-level PREPARE uses
+//  wdo_addslashes, which escapes `'` / `\` / `\0` / `\n` / `\r` /
+//  `Ctrl-Z` but is NOT binary-safe: BLOBs with NUL bytes get
+//  truncated server-side. PrepareBin( cSql ) uses mysql_stmt_* with
+//  native binary protocol — recommended for anything beyond ASCII.
+//  Deduped under s_mtxWdoMySqlEmuPrepareWarned.
+//	-------------------------------------------------------  //
+
+STATIC PROCEDURE _WdoMySqlWarnEmuPrepareOnce( cPoolKey )
+
+   LOCAL cKey   := iif( Empty( cPoolKey ), "-", AllTrim( cPoolKey ) )
+   LOCAL lFirst := .F.
+
+   hb_mutexLock( s_mtxWdoMySqlEmuPrepareWarned )
+   IF ! hb_HHasKey( s_hWdoMySqlEmuPrepareWarned, cKey )
+      s_hWdoMySqlEmuPrepareWarned[ cKey ] := .T.
+      lFirst := .T.
+   ENDIF
+   hb_mutexUnlock( s_mtxWdoMySqlEmuPrepareWarned )
+
+   IF lFirst
+      _d( "WDO_MySql[" + cKey + "]: Prepare() uses text-level escape" + ;
+          " (wdo_addslashes) — NOT binary-safe for BLOBs/NUL bytes." + ;
+          " Prefer oConn:PrepareBin( cSql ) for native mysql_stmt_*" + ;
+          " binary protocol. Set lWarnEmuPrepare:=.F. to silence." )
+   ENDIF
+
+RETU
+
+//	-------------------------------------------------------  //
+//  _WdoMySqlSslModeValue( cMode ) -> nSslMode
+//
+//  Maps a human-readable ssl_mode string to the SSL_MODE_* int that
+//  mysql_options(MYSQL_OPT_SSL_MODE, ...) expects. Unknown values
+//  default to SSL_MODE_REQUIRED (safest fallback).
+//	-------------------------------------------------------  //
+
+STATIC FUNCTION _WdoMySqlSslModeValue( cMode )
+
+   LOCAL cLow := Lower( AllTrim( cMode ) )
+
+   DO CASE
+   CASE cLow == "prefer"      ; RETURN SSL_MODE_PREFERRED
+   CASE cLow == "require"     ; RETURN SSL_MODE_REQUIRED
+   CASE cLow == "verify-ca"   ; RETURN SSL_MODE_VERIFY_CA
+   CASE cLow == "verify-full" ; RETURN SSL_MODE_VERIFY_IDENTITY
+   ENDCASE
+
+RETURN SSL_MODE_REQUIRED
 
 //	-------------------------------------------------------  //
 

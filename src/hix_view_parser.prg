@@ -1522,25 +1522,38 @@ RETURN aLocalErrors
 // Ejemplo:
 // oParser:ValidateMacroExpr( "Upper(cVar)", 10, @aErrors )
 // ============================================================
-// [A3.3.7] Note: &() uses Harbour's process-level macro cache for successful
-// compilations. Two calls with the same cExpr string will return the same
-// syntactic result — acceptable because validation is SYNTAX-only, not semantic.
-// Failed compilations are NOT cached; each invalid call re-throws.
+// [A3.3.7] Note: macro cache (process-level) applies to both operators;
+// two calls with the same cExpr string return the same syntactic result
+// — acceptable because validation is SYNTAX-only, not semantic. Failed
+// compilations are NOT cached; each invalid call re-throws.
+// [F11] Migrado de `&()` a `hb_macroBlock()` por consistencia con
+// `hix_view_transpile.prg:457` y por superficie: el operador `&()`
+// es parser + evaluator, hb_macroBlock solo parsea y devuelve el
+// codeblock. Para validacion sintactica es la primitiva correcta.
 METHOD ValidateMacroExpr( cExpr, nLine, aErrors ) CLASS HIX_Parser
 
-   LOCAL bCode, oErr
+   LOCAL bCode, oErr, cDesc
    LOCAL lPass := .T.
 
    TRY
 
-      bCode := &( '{|| (' + cExpr + ')}' )
+      bCode := hb_macroBlock( '{|| (' + cExpr + ')}' )
    CATCH oErr
       lPass := .F.
-      AAdd( aErrors, { nLine, "ERROR", oErr:Description + " (line " + AllTrim( Str( nLine ) ) + ")", cExpr } )
+      cDesc := iif( ValType( oErr:Description ) == "C", oErr:Description, "Macro syntax error" )
+      AAdd( aErrors, { nLine, "ERROR", cDesc + " (line " + AllTrim( Str( nLine ) ) + ")", cExpr } )
 
    END
 
-   bCode := nil
+   // [F11] hb_macroBlock devuelve NIL (sin throw) en ciertos
+   // syntax errors — a diferencia de `&()` que siempre lanzaba.
+   // Tratar NIL como fallo explicito.
+   IF lPass .AND. bCode == NIL
+      lPass := .F.
+      AAdd( aErrors, { nLine, "ERROR", "Macro compile returned NIL (line " + AllTrim( Str( nLine ) ) + ")", cExpr } )
+   ENDIF
+
+   bCode := NIL
 
 RETURN lPass
 

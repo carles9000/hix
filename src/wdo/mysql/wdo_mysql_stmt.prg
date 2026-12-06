@@ -244,6 +244,7 @@ METHOD FetchAll( lAssoc, aNoEscape ) CLASS WDO_MySqlStmt
 
    LOCAL oRs
    LOCAL aData := {}
+   LOCAL nMax  := WDO_FetchMaxRows()  //  [G14]
 
    __defaultNIL( @lAssoc,    .F. )
    __defaultNIL( @aNoEscape, {}  )
@@ -251,10 +252,18 @@ METHOD FetchAll( lAssoc, aNoEscape ) CLASS WDO_MySqlStmt
    IF lAssoc
       DO WHILE ( ! Empty( oRs := ::Fetch_Assoc( aNoEscape ) ) )
          AAdd( aData, oRs )
+         IF nMax > 0 .AND. Len( aData ) >= nMax
+            WDO_FetchMaxRowsWarn( "MySQL", nMax, Len( aData ), ::cSql )
+            EXIT
+         ENDIF
       ENDDO
    ELSE
       DO WHILE ( ! Empty( oRs := ::Fetch( aNoEscape ) ) )
          AAdd( aData, oRs )
+         IF nMax > 0 .AND. Len( aData ) >= nMax
+            WDO_FetchMaxRowsWarn( "MySQL", nMax, Len( aData ), ::cSql )
+            EXIT
+         ENDIF
       ENDDO
    ENDIF
 
@@ -264,10 +273,18 @@ RETU aData
 
 METHOD Free() CLASS WDO_MySqlStmt
 
-   LOCAL cDealloc
+   LOCAL cDealloc, nPos
 
    IF ::lFreed
       RETU NIL
+   ENDIF
+
+   //  [G15] Desregistrar del aLiveStmts de la conn.
+   IF ::oConn != NIL .AND. ::oConn:aLiveStmts != NIL
+      nPos := AScan( ::oConn:aLiveStmts, {| x | x == SELF } )
+      IF nPos > 0
+         hb_ADel( ::oConn:aLiveStmts, nPos, .T. )
+      ENDIF
    ENDIF
 
    IF ::hRes != 0

@@ -26,6 +26,11 @@
 STATIC s_nJwtExpSec  := 3600
 STATIC s_cJwtAud    := ""
 STATIC s_nJwtLeeway := 0
+// [H2] Hard cap on exp distance from iat. Default 24h — a JWT that claims
+// exp=iat+10y would otherwise never expire. Pass 0 via HIX_MwJwtSetup to
+// disable the cap (not recommended; used by legacy tests that forge
+// long-lived tokens).
+STATIC s_nJwtMaxExp := 86400
 
 // ============================================================
 // HIX_MwJwtSetup — set signing key and default expiry seconds.
@@ -33,7 +38,7 @@ STATIC s_nJwtLeeway := 0
 // store ("jwt") so any deployment style (hixstyle / standalone)
 // can override it.
 // ============================================================
-PROCEDURE HIX_MwJwtSetup( cKey, nExpSecs, cAud, nLeeway )
+PROCEDURE HIX_MwJwtSetup( cKey, nExpSecs, cAud, nLeeway, nMaxExp )
 
    IF ValType( cKey     ) == "C" .AND. ! Empty( cKey     ) ; HIX_KeySet( "jwt", cKey ) ; ENDIF
 
@@ -43,14 +48,20 @@ PROCEDURE HIX_MwJwtSetup( cKey, nExpSecs, cAud, nLeeway )
 
    IF ValType( nLeeway  ) == "N" .AND. nLeeway  >= 0       ; s_nJwtLeeway := nLeeway    ; ENDIF
 
+   IF ValType( nMaxExp  ) == "N" .AND. nMaxExp  >= 0       ; s_nJwtMaxExp := nMaxExp    ; ENDIF
+
 RETURN
 
 // ============================================================
 // HIX_JwtDefaultKey / HIX_JwtDefaultExp — used by the MW layer.
 // Key is delegated to the shared store; expiry stays module-local.
 // ============================================================
+// [C2] No fallback — a published default lets anyone sign HS256 tokens
+// for a misconfigured instance. Return "" so HIX_JwtEncode/Validate
+// surface the misconfiguration instead of silently signing with a
+// public secret.
 FUNCTION HIX_JwtDefaultKey()
-RETURN HIX_KeyGet( "jwt", "H!x@JWT@2026" )
+RETURN HIX_KeyGet( "jwt", "" )
 
 FUNCTION HIX_JwtDefaultExp()
 RETURN s_nJwtExpSec
@@ -61,16 +72,23 @@ RETURN s_cJwtAud
 FUNCTION HIX_JwtLeeway()
 RETURN s_nJwtLeeway
 
+FUNCTION HIX_JwtMaxExp()
+RETURN s_nJwtMaxExp
+
 // ============================================================
 // HIX_MwJwtConfig -- returns current JWT configuration hash.
 // Used by tests and diagnostics.
 // ============================================================
+// [C2] Never surface the raw key. Diagnostics get a boolean telling
+// the operator whether a key is wired up — enough to detect a missing
+// HIX_KeySet() in the deployment, zero exfil surface.
 FUNCTION HIX_MwJwtConfig()
 RETURN { ;
-   "exp"    => s_nJwtExpSec,     ;
-   "key"    => HIX_JwtDefaultKey(), ;
-   "aud"    => s_cJwtAud,        ;
-   "leeway" => s_nJwtLeeway }
+   "exp"     => s_nJwtExpSec,                    ;
+   "key_set" => ! Empty( HIX_JwtDefaultKey() ),  ;
+   "aud"     => s_cJwtAud,                       ;
+   "leeway"  => s_nJwtLeeway,                    ;
+   "max_exp" => s_nJwtMaxExp }
 
 // ============================================================
 // HIX_JwtEncode — builds a signed JWT from a data hash.
@@ -186,10 +204,27 @@ FUNCTION HIX_JwtValidate( cToken, cKey )
 
    ENDIF
 
-   // exp: reject if expired beyond leeway (A1.10 adds leeway window).
-   nExp := hb_HGetDef( hPayload, "exp", 0 )
+   // [H2] exp must be present, numeric and > 0. Missing / zero / negative
+   // previously fell into "no expiry check" — accepting eternal tokens.
+   nExp := hb_HGetDef( hPayload, "exp", NIL )
 
-   IF nExp > 0 .AND. nNow > nExp + s_nJwtLeeway
+   IF ValType( nExp ) != "N" .OR. nExp <= 0
+
+      RETURN NIL
+
+   ENDIF
+
+   // Expiry window — reject if expired beyond leeway (A1.10 adds leeway window).
+   IF nNow > nExp + s_nJwtLeeway
+
+      RETURN NIL
+
+   ENDIF
+
+   // [H2] Hard cap: reject tokens that claim exp far beyond iat. Prevents
+   // a leaked token from being valid for years. s_nJwtMaxExp == 0 disables
+   // the cap (opt-out for legacy forged tokens in tests).
+   IF s_nJwtMaxExp > 0 .AND. nExp - nIat > s_nJwtMaxExp + s_nJwtLeeway
 
       RETURN NIL
 

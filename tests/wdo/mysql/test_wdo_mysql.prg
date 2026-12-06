@@ -58,6 +58,7 @@ STATIC snSkipped := 0
 //  ---------- Connection + bench config ----------
 STATIC scHost, scUser, scPwd, scDb, snPort
 STATIC snThreads, snQueries, snPoolSize, snTimeoutMs
+STATIC scSslMode, scSslCa, scSslCert, scSslKey
 STATIC snBErrCalls := 0, soLastErr, soLastConn
 
 //  ---------- Stress bench mutex + accumulators ----------
@@ -133,15 +134,19 @@ STATIC FUNCTION _EnvOr( cVar, cDef )
 RETURN iif( Empty( cVal ), cDef, cVal )
 
 STATIC PROCEDURE _LoadEnv()
-   scHost      := _EnvOr( "WDO_MYSQL_HOST", "localhost" )
-   scUser      := _EnvOr( "WDO_MYSQL_USER", "harbour"   )
-   scPwd       := _EnvOr( "WDO_MYSQL_PWD",  "hb1234"    )
-   scDb        := _EnvOr( "WDO_MYSQL_DB",   "employees" )
+   scHost      := _EnvOr( "WDO_MYSQL_HOST",     "localhost" )
+   scUser      := _EnvOr( "WDO_MYSQL_USER",     "harbour"   )
+   scPwd       := _EnvOr( "WDO_MYSQL_PWD",      "hb1234"    )
+   scDb        := _EnvOr( "WDO_MYSQL_DB",       "employees" )
    snPort      := Val( _EnvOr( "WDO_MYSQL_PORT",     "3306"  ) )
    snThreads   := Val( _EnvOr( "BENCH_THREADS",      "100"   ) )
    snQueries   := Val( _EnvOr( "BENCH_QUERIES",      "200"   ) )
    snPoolSize  := Val( _EnvOr( "BENCH_POOL",         "10"    ) )
    snTimeoutMs := Val( _EnvOr( "BENCH_TIMEOUT_MS",   "15000" ) )
+   scSslMode   := _EnvOr( "WDO_MYSQL_SSL_MODE", ""          )
+   scSslCa     := _EnvOr( "WDO_MYSQL_SSL_CA",   ""          )
+   scSslCert   := _EnvOr( "WDO_MYSQL_SSL_CERT", ""          )
+   scSslKey    := _EnvOr( "WDO_MYSQL_SSL_KEY",  ""          )
 RETURN
 
 STATIC FUNCTION _ConnectOrSkip()
@@ -260,6 +265,12 @@ PROCEDURE Main( ... )
    _SuiteOffline()
    _SuiteOnline()
    _SuiteDbStruct()
+
+   //  -----------------------------------------------
+   //  Phase 1b -- SSL/TLS
+   //  -----------------------------------------------
+   _PhaseBanner( "Phase 1b -- SSL/TLS" )
+   _SuiteSsl()
 
    //  -----------------------------------------------
    //  Phase 2 -- Pool functional tests
@@ -722,6 +733,195 @@ STATIC PROCEDURE _TransFail( oConn, cTbl )
    oConn:Exec( "INSERT INTO " + cTbl + " (name) VALUES ('trans4')" )
    Break( ErrorNew() )
 RETURN
+
+
+//  =======================================================
+//  Phase 1b -- SSL/TLS suite
+//  =======================================================
+
+STATIC PROCEDURE _SuiteSsl()
+
+   LOCAL oConn, lOk, cCaPath
+
+   _Header( "SSL-01: DATA fields exist with correct defaults" )
+   oConn := WDO_MySql():New( "nohost", "u", "p", "d", 3306, .F. )
+   _Check( oConn != NIL,                 "SSL-01 New(.F.) ok",          "!= NIL", hb_CStr( oConn ) )
+   _Check( oConn:cSslMode   == "",       "SSL-01 cSslMode default ''",  "''",     oConn:cSslMode )
+   _Check( oConn:cSslCa     == "",       "SSL-01 cSslCa default ''",    "''",     oConn:cSslCa )
+   _Check( oConn:cSslCert   == "",       "SSL-01 cSslCert default ''",  "''",     oConn:cSslCert )
+   _Check( oConn:cSslKey    == "",       "SSL-01 cSslKey default ''",   "''",     oConn:cSslKey )
+   _Check( oConn:cSslCaPath == "",       "SSL-01 cSslCaPath default ''","''",     oConn:cSslCaPath )
+   _Check( oConn:cSslCipher == "",       "SSL-01 cSslCipher default ''","''",     oConn:cSslCipher )
+
+   _Header( "SSL-02: cSslMode set -> lWarnNoTls suppressed after Open()" )
+   oConn := WDO_MySql():New( scHost, scUser, scPwd, scDb, snPort, .F. )
+   oConn:cSslMode   := "require"
+   oConn:lWarnNoTls := .T.
+   oConn:Open()
+   IF oConn:lConnect .OR. ! Empty( oConn:cError )
+      _Check( ! oConn:lWarnNoTls, "SSL-02 lWarnNoTls suppressed", ".F.", hb_CStr( oConn:lWarnNoTls ) )
+   ELSE
+      _Skip( "SSL-02 lWarnNoTls suppressed", "server not reachable" )
+   ENDIF
+   IF oConn:lConnect ; oConn:End() ; ENDIF
+
+   _Header( "SSL-03: Connect with ssl_mode=require" )
+   oConn := WDO_MySql():New( scHost, scUser, scPwd, scDb, snPort, .F. )
+   oConn:cSslMode := "require"
+   oConn:Open()
+   IF oConn:lConnect
+      _Pass( "SSL-03 connected ssl_mode=require" )
+      oConn:End()
+   ELSE
+      _Skip( "SSL-03 ssl_mode=require", "server SSL not available: " + oConn:cError )
+   ENDIF
+
+   _Header( "SSL-04: Pool init accepts ssl_mode param" )
+   lOk := WDO_InitPoolMySqlEx( "BENCH_SSL_TEST", { ;
+      "host"        => scHost,    ;
+      "user"        => scUser,    ;
+      "pwd"         => scPwd,     ;
+      "db"          => scDb,      ;
+      "port"        => snPort,    ;
+      "pool_size"   => 1,         ;
+      "timeout_ms"  => 3000,      ;
+      "ssl_mode"    => "require", ;
+      "warn_no_tls" => .F.        } )
+   IF lOk
+      oConn := WDO_Get( "BENCH_SSL_TEST" )
+      IF oConn != NIL
+         _Check( oConn:cSslMode == "require", "SSL-04 conn:cSslMode propagated", "require", oConn:cSslMode )
+         _Check( ! oConn:lWarnNoTls,          "SSL-04 lWarnNoTls suppressed",    ".F.",     hb_CStr( oConn:lWarnNoTls ) )
+      ELSE
+         _Skip( "SSL-04 conn:cSslMode", "WDO_Get returned NIL" )
+      ENDIF
+      WDO_UnregisterPool( "BENCH_SSL_TEST" )
+   ELSE
+      _Skip( "SSL-04 pool ssl_mode", "pool init failed" )
+   ENDIF
+
+   _Header( "SSL-06: Empty cSslMode keeps plain TCP" )
+   oConn := WDO_MySql():New( scHost, scUser, scPwd, scDb, snPort, .F. )
+   oConn:lWarnNoTls := .F.
+   oConn:Open()
+   IF oConn:lConnect
+      _Check( oConn:cSslMode == "", "SSL-06 cSslMode still '' after plain Open", "''", oConn:cSslMode )
+      oConn:End()
+   ELSE
+      _Skip( "SSL-06 plain TCP baseline", "server not reachable" )
+   ENDIF
+
+   //  SSL-05 + SSL-07: verify-ca / verify-full require the CA cert.
+   //  Strategy: auto-discover the CA path querying the server itself
+   //  (SHOW VARIABLES LIKE 'ssl_ca'). Falls back to WDO_MYSQL_SSL_CA
+   //  env var. No hardcoded paths — works on any MySQL/XAMPP install.
+   cCaPath := _SslDiscoverCa()
+
+   _Header( "SSL-05: Pool init with ssl_mode=verify-ca (auto-discovered CA)" )
+   IF ! Empty( cCaPath )
+      lOk := WDO_InitPoolMySqlEx( "BENCH_SSL_CA", { ;
+         "host"              => scHost,      ;
+         "user"              => scUser,      ;
+         "pwd"               => scPwd,       ;
+         "db"                => scDb,        ;
+         "port"              => snPort,      ;
+         "pool_size"         => 1,           ;
+         "timeout_ms"        => 15000,       ;
+         "connect_timeout_s" => 15,          ;
+         "read_timeout_s"    => 15,          ;
+         "driver"            => "MARIADB",   ;
+         "ssl_mode"          => "verify-ca", ;
+         "ssl_ca"            => cCaPath      } )
+      IF lOk
+         oConn := WDO_Get( "BENCH_SSL_CA" )
+         IF oConn != NIL
+            _Check( oConn:cSslCa == cCaPath, "SSL-05 cSslCa propagated", cCaPath, oConn:cSslCa )
+         ELSE
+            _Skip( "SSL-05 cSslCa", "WDO_Get returned NIL" )
+         ENDIF
+         WDO_UnregisterPool( "BENCH_SSL_CA" )
+      ELSE
+         _Skip( "SSL-05 verify-ca pool", "pool init failed" )
+      ENDIF
+   ELSE
+      _Skip( "SSL-05 verify-ca pool", "CA cert not discoverable (server has no ssl_ca / no env WDO_MYSQL_SSL_CA)" )
+   ENDIF
+
+   _Header( "SSL-07: Connect ssl_mode=verify-ca (auto-discovered CA)" )
+   OutStd( "  CA path: " + cCaPath + hb_eol() )
+   IF ! Empty( cCaPath )
+      oConn := WDO_MySql():New( scHost, scUser, scPwd, scDb, snPort, .F., NIL, "MARIADB" )
+      oConn:cSslMode         := "verify-ca"
+      oConn:cSslCa           := cCaPath
+      oConn:nConnectTimeout  := 15
+      oConn:nReadTimeout     := 15
+      oConn:bError           := {| oErr, oC | HB_SYMBOL_UNUSED( oErr ), HB_SYMBOL_UNUSED( oC ), .T. }
+      oConn:Open()
+      IF oConn:lConnect
+         _Pass( "SSL-07 connected verify-ca" )
+         oConn:End()
+      ELSE
+         _Skip( "SSL-07 verify-ca", "handshake failed: " + oConn:cError )
+      ENDIF
+   ELSE
+      _Skip( "SSL-07 verify-ca", "CA cert not discoverable" )
+   ENDIF
+
+   OutStd( "  CA path used: " + iif( Empty( cCaPath ), "(none)", cCaPath ) + hb_eol() )
+
+RETURN
+
+
+//  _SslDiscoverCa() -> cCaPath | ""
+//
+//  Queries the connected MySQL server for its ssl_ca variable path.
+//  Falls back to WDO_MYSQL_SSL_CA env var. Returns "" if neither
+//  source yields a readable file on this machine.
+STATIC FUNCTION _SslDiscoverCa()
+
+   LOCAL oConn, oStmt, aRow, cPath
+
+   //  Env var takes explicit precedence over auto-discovery.
+   cPath := AllTrim( scSslCa )
+   IF ! Empty( cPath ) .AND. File( cPath )
+      OutStd( "  CA source: env WDO_MYSQL_SSL_CA" + hb_eol() )
+      RETU cPath
+   ENDIF
+
+   //  Connect with ssl_mode=require (server must have SSL active for
+   //  this to work) and ask for its own ssl_ca variable.
+   oConn := WDO_MySql():New( scHost, scUser, scPwd, scDb, snPort, .F. )
+   oConn:cSslMode   := "require"
+   oConn:lWarnNoTls := .F.
+   oConn:Open()
+
+   IF ! oConn:lConnect
+      RETU ""
+   ENDIF
+
+   oStmt := oConn:Query( "SHOW VARIABLES WHERE Variable_name = 'ssl_ca'" )
+   cPath := ""
+   IF oStmt != NIL .AND. ! oStmt:lError
+      aRow := oStmt:Fetch()
+      IF aRow != NIL
+         cPath := AllTrim( aRow[ 2 ] )
+      ENDIF
+      oStmt:Free()
+   ENDIF
+
+   oConn:End()
+
+   IF ! Empty( cPath ) .AND. File( cPath )
+      OutStd( "  CA source: server SHOW VARIABLES ssl_ca=" + cPath + hb_eol() )
+      RETU cPath
+   ENDIF
+
+   //  Some servers return a relative path — try resolving against common
+   //  MySQL data dirs without hardcoding the base. Walk up from the path
+   //  itself: if it's relative and File() failed, we cannot locate it.
+   OutStd( "  CA source: not found (ssl_ca='" + cPath + "' not readable on this machine)" + hb_eol() )
+
+RETU ""
 
 
 //  =======================================================

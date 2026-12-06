@@ -7,8 +7,8 @@
                Mozilla Public License, v. 2.0. (https://mozilla.org/MPL/2.0/).
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
-#DEFINE HIX_VERSION_SERVER                "2.5"
-#DEFINE HIX_SUBVERSION_SERVER             ".5"     // ".01"
+#DEFINE HIX_VERSION_SERVER                "2.6"
+#DEFINE HIX_SUBVERSION_SERVER             ""       // ".01"
 #DEFINE HIX_LOG_MODULE HIX_MOD_SERVER
 #DEFINE SW_SHOW                              5
 
@@ -80,6 +80,7 @@ CLASS THixServer
    METHOD AddRouteDelete( cName, cPattern, bAction, cMw, cScope, uCargo, lStream )
    METHOD DeleteRoute( cName )
    METHOD AddRouteGroup( cPrefix, cMw, cScope, bBlock )
+   METHOD Use( xMw, cName )
    METHOD SetRouteHandler( cEvent, bAction )
    METHOD RouteList()
    METHOD DenyDir(  cDir )
@@ -176,8 +177,16 @@ METHOD Start( lModal ) CLASS THixServer
 
    LOCAL cDomain, cBanner, cAppCfg, cHost
    LOCAL nPort
-   
+
    hb_default( @lModal, .t. )
+
+   // [D20] guard contra doble arranque. Un segundo Start() sin Stop()
+   // previo abandonaria el accept loop y los pools del primero
+   // (::hThread y ::oPool* se reasignan, los handles quedan huerfanos).
+   IF ::lRunning
+      lw( "Server:Start() ignored - already running" )
+      RETURN Self
+   ENDIF
 
    _HixServerSetStopRequested( .F. )
 
@@ -325,6 +334,7 @@ RETURN Self
 METHOD Stop() CLASS THixServer
 
    LOCAL nT0
+   LOCAL nAcceptGraceSec := UConfig( "server", "stop_accept_grace_sec", 10 )
 
    IF ! ::lStarted
 
@@ -340,6 +350,14 @@ METHOD Stop() CLASS THixServer
 
       RETURN NIL
 
+   ENDIF
+
+   // [D20] idempotente a nivel de accept loop. Si Stop() ya hizo el
+   // join del thread y volvemos a entrar (test, dispatcher /hix-stop
+   // disparado en paralelo con shutdown manual), saltar el flujo de
+   // join/pools/close para no doble-cerrar.
+   IF ! ::lRunning .AND. ::hThread == NIL
+      RETURN NIL
    ENDIF
 
    // Antes de cerrar conexiones...
@@ -368,7 +386,18 @@ METHOD Stop() CLASS THixServer
    IF ::hThread != NIL
 
       nT0 := hb_MilliSeconds()
-      hb_threadJoin( ::hThread )
+      // [D20] plazo al join del accept loop. Con el patron antiguo
+      // (hb_threadJoin sin timeout), un accept loop colgado dentro del
+      // handler de accept bloqueaba el Stop() indefinido. Con
+      // hb_threadWait el shutdown garantiza progreso en <=grace segs.
+      IF hb_threadWait( ::hThread, nAcceptGraceSec ) == 0
+         lw( "Accept loop did not exit in " + hb_NToS( nAcceptGraceSec ) + ;
+             "s - forcing quit" )
+         hb_threadQuitRequest( ::hThread )
+         hb_threadDetach( ::hThread )
+      ELSE
+         hb_threadJoin( ::hThread )
+      ENDIF
       _LC( "wait", "Accept loop joined (" + _FmtElapsed( nT0 ) + ")" )
       ::hThread := NIL
 
@@ -440,9 +469,15 @@ METHOD _Init() CLASS THixServer
 
    IF ::lOwnsGlobals
 
-      HIX_ProxyInit( UConfig( "server", "trusted_proxies", "" ) )
+      IF ! HIX_ProxyInit( UConfig( "server", "trusted_proxies", "" ) )
 
-      IF ! Empty( UConfig( "server", "trusted_proxies", "" ) )
+         // [H6] parse fallo — marcar init negativo para que el operador
+         // vea la entrada en el boot log y no asuma trusted_proxies cargado.
+         HIX_BootLogAdd( "server", "init", .F., ;
+            "proxy trusted='" + UConfig( "server", "trusted_proxies", "" ) + ;
+            "' PARSE FAILED — no IP is trusted" )
+
+      ELSEIF ! Empty( UConfig( "server", "trusted_proxies", "" ) )
 
          HIX_BootLogAdd( "server", "init", .T., ;
             "proxy trusted=" + UConfig( "server", "trusted_proxies", "" ) )
@@ -451,11 +486,21 @@ METHOD _Init() CLASS THixServer
 
       IF ! Empty( UConfig( "firewall", "filter", "" ) )
 
-         HIX_FirewallSetup( UConfig( "firewall", "filter", "" ), ;
-            UConfig( "firewall", "mode", "blacklist" ) )
-         HIX_BootLogAdd( "server", "init", .T., ;
-            "firewall mode=" + UConfig( "firewall", "mode", "blacklist" ) + ;
-            " filter=" + _FwFilterDisplay( UConfig( "firewall", "filter", "" ) ) )
+         IF ! HIX_FirewallSetup( UConfig( "firewall", "filter", "" ), ;
+               UConfig( "firewall", "mode", "blacklist" ) )
+
+            // [H6] parse fallo — firewall queda inactivo, avisar
+            HIX_BootLogAdd( "server", "init", .F., ;
+               "firewall mode=" + UConfig( "firewall", "mode", "blacklist" ) + ;
+               " filter=" + _FwFilterDisplay( UConfig( "firewall", "filter", "" ) ) + ;
+               " PARSE FAILED — firewall NOT active" )
+
+         ELSE
+            HIX_BootLogAdd( "server", "init", .T., ;
+               "firewall mode=" + UConfig( "firewall", "mode", "blacklist" ) + ;
+               " filter=" + _FwFilterDisplay( UConfig( "firewall", "filter", "" ) ) )
+
+         ENDIF
 
       ENDIF
 
@@ -760,6 +805,8 @@ METHOD _FlushRouteQueue() CLASS THixServer
                iif( Len( aItem ) >= 9, aItem[ 9 ], .F. ) )
          CASE aItem[ 1 ] == "group"
             HIX_RouteGroup( aItem[ 2 ], aItem[ 3 ], aItem[ 4 ], aItem[ 5 ], Self )
+         CASE aItem[ 1 ] == "use"
+            HIX_RouteUseGlobal( aItem[ 2 ], aItem[ 3 ] )
 
       ENDCASE
 
@@ -954,6 +1001,21 @@ METHOD SetRouteHandler( cEvent, bAction ) CLASS THixServer
       HIX_RouteSetHandler( cEvent, bAction )
    ELSE
       lw( "SetRouteHandler ignorado: router no inicializado" )
+
+   ENDIF
+
+RETURN Self
+
+// [C8] Registra un middleware global que corre antes del MW de ruta y
+// tambien en las ramas 404/405. Si el router aun no esta inicializado,
+// se encola y se aplica tras _Init() via _FlushRouteQueue.
+METHOD Use( xMw, cName ) CLASS THixServer
+
+   IF HIX_RoutesIsInit()
+
+      HIX_RouteUseGlobal( xMw, cName )
+   ELSE
+      AAdd( ::aRouteQueue, { "use", xMw, cName } )
 
    ENDIF
 

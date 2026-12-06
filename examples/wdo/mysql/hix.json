@@ -13,9 +13,12 @@
     "mode": "standalone",
     "trusted_proxies": "127.0.0.1 ::1",
     "allowed_hosts": "",
+    "strict_host": false,
     "ssl": false,
     "cert_private": "",
     "cert_public": "",
+    "ssl_min_version": "TLS1.2",
+    "ssl_cipher_list": "",
     "gzip": true,
     "gzip_min_size": 2048,
     "autostart": true,
@@ -46,7 +49,9 @@
     "enabled": true,
     "user": "",
     "password": "",
-    "secret": ""
+    "secret": "",
+    "password_min_length": 12,
+    "disable_legacy_login": false
   },
   "detector":
   {
@@ -68,7 +73,11 @@
     "workers": 100,
     "queue_size": 256,
     "ping_interval_s": 30,
-    "ping_timeout_s": 10
+    "ping_timeout_s": 10,
+    "max_connections": 1024,
+    "max_per_ip": 64,
+    "max_lifetime_s": 3600,
+    "send_timeout_ms": 1000
   },
   "pool_rest":
   {
@@ -90,7 +99,12 @@
     "crypt": false,
     "seed": "",
     "lifetime": 60,
-    "gc_days": 3
+    "gc_days": 3,
+    "gc_interval_s": 300
+  },
+  "security":
+  {
+    "host_prefix": false
   },
   "monitor":
   {

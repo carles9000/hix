@@ -65,7 +65,7 @@ CLASS WDO_Pool
    METHOD Init()
    METHOD Acquire()
    METHOD Release( oConn )
-   METHOD Close()
+   METHOD Close( nTimeoutMs )
    METHOD Stats()
    METHOD Size()                       INLINE ::nSize
    METHOD Busy()
@@ -82,8 +82,11 @@ METHOD New( cDriver, nSize, nTimeoutMs, lPing, bFactory ) CLASS WDO_Pool
    hb_default( @lPing,      .T. )
 
    ::cDriver    := Upper( cDriver )
-   ::nSize      := Max( 1, nSize )
-   ::nTimeoutMs := Max( 0, nTimeoutMs )
+   //  [G10] Clamp duro: pool_size [1..100] y timeout_ms [100..60000].
+   //  hix.json es texto libre — valores fuera de rango queman memoria
+   //  o dejan workers sin margen de recuperación.
+   ::nSize      := WDO_ClampPoolSize(    nSize,      ::cDriver )
+   ::nTimeoutMs := WDO_ClampPoolTimeout( nTimeoutMs, ::cDriver )
    ::lPing      := lPing
    ::bFactory   := bFactory
    ::aItems     := {}
@@ -169,6 +172,16 @@ METHOD Acquire() CLASS WDO_Pool
    DO WHILE oConn == NIL
 
       hb_mutexLock( ::hMutex )
+      // [G2] Re-check lClosed dentro del mismo lock que lee aItems:
+      // sin esto, Close puede marcar closed + tear-down conexiones
+      // entre el fast-path (161) y este scan, dejando Acquire
+      // devolviendo un oConn ya cerrado.
+      IF ::lClosed
+         hb_mutexUnlock( ::hMutex )
+         HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Acquire (tid=" + hb_NToS( nTid ) + ;
+                  "): pool CLOSED (racing with Close), returning NIL" )
+         RETU NIL
+      ENDIF
       FOR i := 1 TO Len( ::aItems )
          IF ! ::aItems[ i ][ 2 ]     // not busy
             ::aItems[ i ][ 2 ] := .T.
@@ -270,10 +283,35 @@ METHOD Release( oConn ) CLASS WDO_Pool
 
    LOCAL i, nPos, nSlot := 0
    LOCAL nTid := hb_threadId( hb_threadSelf() )
+   LOCAL aPendingStmts, oStmt
 
    IF oConn == NIL
       HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Release : oConn==NIL, no-op" )
       RETU NIL
+   ENDIF
+
+   //  [G15] Free() de stmts vivos ANTES del rollback / mark-free.
+   //  Sin esto, un destructor tardío (Harbour GC) o un ::Free()
+   //  explícito posterior invocaría PQclear / mysql_stmt_close /
+   //  sqlite3_finalize sobre una conn ya reasignada a otro hilo —
+   //  carrera contra las operaciones del nuevo propietario, o
+   //  DEALLOCATE sneaking en una transacción ajena.
+   IF hb_IsArray( oConn:aLiveStmts ) .AND. Len( oConn:aLiveStmts ) > 0
+      // Copia defensiva — Free() muta oConn:aLiveStmts (hb_ADel)
+      aPendingStmts := AClone( oConn:aLiveStmts )
+      HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Release (tid=" + hb_NToS( nTid ) + ;
+               "): auto-Free of " + hb_NToS( Len( aPendingStmts ) ) + ;
+               " live stmt(s)" )
+      FOR EACH oStmt IN aPendingStmts
+         IF oStmt != NIL .AND. hb_IsObject( oStmt )
+            TRY
+               oStmt:Free()
+            CATCH
+               // Swallow — stmt ya en estado inconsistente no debe
+               // bloquear el retorno al pool.
+            END
+         ENDIF
+      NEXT
    ENDIF
 
    //  Defensive rollback: never return a dirty connection to the pool
@@ -315,22 +353,79 @@ METHOD Release( oConn ) CLASS WDO_Pool
 RETU NIL
 
 
-//  Close pool: mark closed, tear down all connections. Wakes waiters.
-METHOD Close() CLASS WDO_Pool
+//  Close pool: mark closed, wait for busy slots to drain (up to nTimeoutMs),
+//  tear down all connections. Wakes waiters.
+//
+//  [C11] nTimeoutMs es el plazo máximo para que los workers con conexiones
+//  en vuelo terminen sus Query/Exec antes del teardown. Default 5000ms
+//  (WDO_POOL_DEFAULT_TIMEOUT). Si se pasa 0, teardown inmediato (compat con
+//  tests que hacen Close/Acquire a toda prisa). Si se pasa -1, teardown
+//  inmediato con WARN — para shutdown abrupto bajo señal.
+METHOD Close( nTimeoutMs ) CLASS WDO_Pool
 
    LOCAL i, oConn, nTotal, nBusy := 0
+   LOCAL nWaited := 0, lWarnedWait := .F.
+
+   hb_default( @nTimeoutMs, WDO_POOL_DEFAULT_TIMEOUT )
+   IF nTimeoutMs < 0
+      nTimeoutMs := 0
+   ENDIF
 
    HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Close: BEGIN (tid=" + ;
-            hb_NToS( hb_threadId( hb_threadSelf() ) ) + ")" )
+            hb_NToS( hb_threadId( hb_threadSelf() ) ) + ", drain_timeout=" + ;
+            hb_NToS( nTimeoutMs ) + "ms)" )
 
+   // [G2] Marcar closed BAJO el mismo mutex que Acquire usa para leer
+   // aItems. Sin esto, un Acquire que acaba de pasar el fast-path
+   // (::lClosed == .F.) encuentra un slot libre y lo devuelve mientras
+   // Close está teardown-eando las conexiones.
+   hb_mutexLock( ::hMutex )
    ::lClosed := .T.
+   hb_mutexUnlock( ::hMutex )
    hb_mutexNotifyAll( ::hNotify )
    HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Close: notified all waiters" )
+
+   // [C11] Esperar a que nBusy == 0 o deadline. Sin esto el teardown
+   // libera el puntero libmysql/libpq/sqlite3* mientras un worker aún
+   // está ejecutando Query/Exec sobre él → crash del puntero. Nuevos
+   // Acquire ya quedan bloqueados por lClosed (arriba).
+   DO WHILE nTimeoutMs > 0
+
+      hb_mutexLock( ::hMutex )
+      nBusy := 0
+      FOR i := 1 TO Len( ::aItems )
+         IF ::aItems[ i ][ 2 ]
+            nBusy++
+         ENDIF
+      NEXT
+      hb_mutexUnlock( ::hMutex )
+
+      IF nBusy == 0
+         EXIT
+      ENDIF
+
+      IF ! lWarnedWait
+         HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Close: waiting drain of " + ;
+                  hb_NToS( nBusy ) + " busy slots" )
+         lWarnedWait := .T.
+      ENDIF
+
+      IF nWaited >= nTimeoutMs
+         EXIT
+      ENDIF
+
+      //  Release notifica ::hNotify cada liberación — nos despierta sin
+      //  tener que girar el slice completo en cada vuelta.
+      hb_mutexSubscribe( ::hNotify, WDO_POOL_NOTIFY_TICK / 1000.0 )
+      nWaited += WDO_POOL_NOTIFY_TICK
+
+   ENDDO
 
    hb_mutexLock( ::hMutex )
    nTotal := Len( ::aItems )
 
    //  Contar busy antes de teardown para diagnóstico de leaks
+   nBusy := 0
    FOR i := 1 TO nTotal
       IF ::aItems[ i ][ 2 ]
          nBusy++
@@ -339,7 +434,8 @@ METHOD Close() CLASS WDO_Pool
 
    IF nBusy > 0
       HIX_Dbg( "[WDO_Pool:" + ::cDriver + "] Close: WARNING " + hb_NToS( nBusy ) + ;
-               "/" + hb_NToS( nTotal ) + " slots still busy at shutdown" )
+               "/" + hb_NToS( nTotal ) + " slots still busy at shutdown (force teardown after " + ;
+               hb_NToS( nWaited ) + "ms drain wait)" )
    ENDIF
 
    FOR i := 1 TO nTotal
@@ -399,14 +495,36 @@ RETU { ;
 
 //  Register a pool under a driver key. Called by driver-specific
 //  helpers (WDO_InitPoolMySql, ...). Sets sl_HasPools flag.
+//  [G8] Close-before-replace: if cDriver already has a pool, the old
+//  one is closed (outside so_Mutex) before the new reference lands.
+//  Without this, a re-init would silently leak the previous pool's
+//  slots -- open sockets, aLiveStmts never Free'd, mysql_close/PQfinish
+//  never called. Common trigger: hot-reload of hix.json during dev.
 FUNCTION WDO_RegisterPool( cDriver, oPool )
 
    LOCAL cKey := Upper( cDriver )
+   LOCAL oOld := NIL
 
    hb_mutexLock( so_Mutex )
+   IF hb_HHasKey( sh_Pools, cKey )
+      oOld := sh_Pools[ cKey ]
+   ENDIF
    sh_Pools[ cKey ] := oPool
    sl_HasPools      := .T.
    hb_mutexUnlock( so_Mutex )
+
+   //  Teardown the previous pool outside so_Mutex. oOld:Close() grabs
+   //  its own ::hMutex to flip ::lClosed and tear down each slot.
+   //  Holding so_Mutex here would block every other WDO_Get/Register
+   //  for the duration of the drain.
+   IF oOld != NIL
+      _d( "WDO_RegisterPool[" + cKey + "]: replacing existing pool -- closing previous instance" )
+      HIX_Dbg( "[WDO_Pool] RegisterPool: '" + cKey + "' REPLACE (closing previous)" )
+      TRY
+         oOld:Close()
+      CATCH
+      END
+   ENDIF
 
    HIX_Dbg( "[WDO_Pool] RegisterPool: '" + cKey + "' registered (sl_HasPools=T)" )
 
@@ -475,18 +593,26 @@ RETU oPool:Acquire()
 
 
 //  Register a long-lived standalone connection under a key. Used by
-//  drivers without pool semantics (SQLite3). Idempotent: re-registering
-//  the same key overwrites. Callers typically pair with WDO_UnregisterConn
-//  from a shutdown hook.
+//  drivers without pool semantics (SQLite3). Callers typically pair
+//  with WDO_UnregisterConn from a shutdown hook.
+//  [G8] Close-before-replace: a re-register under the same key was
+//  previously silent -- the old conn pointer vanished from the
+//  registry without Close(), leaking the libpq/mysql/sqlite3 handle
+//  and any aLiveStmts. Now we snapshot the previous entry, swap it
+//  out, and close the old conn outside so_MutexConn.
 FUNCTION WDO_RegisterConn( cKey, oConn )
 
    LOCAL cUKey := Upper( hb_defaultValue( cKey, "" ) )
+   LOCAL oOld  := NIL
 
    IF Empty( cUKey ) .OR. oConn == NIL
       RETU NIL
    ENDIF
 
    hb_mutexLock( so_MutexConn )
+   IF hb_HHasKey( sh_StandaloneConns, cUKey )
+      oOld := sh_StandaloneConns[ cUKey ]
+   ENDIF
    sh_StandaloneConns[ cUKey ] := oConn
    hb_mutexUnlock( so_MutexConn )
 
@@ -494,6 +620,22 @@ FUNCTION WDO_RegisterConn( cKey, oConn )
    // hasta que WDO_UnregisterConn() invierta el flag.
    IF hb_isObject( oConn ) .AND. __objHasMsg( oConn, "lStandalone" )
       oConn:lStandalone := .T.
+   ENDIF
+
+   //  Teardown the previous standalone conn outside so_MutexConn.
+   //  Must flip lStandalone first -- the guard installed by this
+   //  very function for the previous registration would neutralize
+   //  Close() otherwise.
+   IF oOld != NIL .AND. hb_isObject( oOld )
+      _d( "WDO_RegisterConn[" + cUKey + "]: replacing existing standalone -- closing previous instance" )
+      HIX_Dbg( "[WDO_Pool] RegisterConn: '" + cUKey + "' REPLACE (closing previous)" )
+      IF __objHasMsg( oOld, "lStandalone" )
+         oOld:lStandalone := .F.
+      ENDIF
+      TRY
+         oOld:Close()
+      CATCH
+      END
    ENDIF
 
    HIX_Dbg( "[WDO_Pool] RegisterConn: '" + cUKey + "' standalone registered" )

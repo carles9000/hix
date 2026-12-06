@@ -73,8 +73,15 @@ STATIC PROCEDURE _TestAbortOnTimeout( hCtx )
 
    hb_idleSleep( 0.8 )
 
+   // [D5 v2.5.23] Tras el timeout el dispatcher llama hb_threadQuitRequest
+   // sobre el hijo. El VM lanza EG_QUIT al salir del próximo yield (fin
+   // del hb_idleSleep del bucle). Resultado: el hijo puede terminar por
+   //   (a) HixShouldAbort() → flag "aborted"   (A1.26 cooperativo)
+   //   (b) EG_QUIT no capturado → flag vacío   (D5 vía VM)
+   // Ambos cuentan como "hijo respetó el timeout". El escenario que NO
+   // debe aparecer es "completed" (bucle terminado sin abort).
    cFlag := AllTrim( hb_MemoRead( cFlagFile ) )
-   HixTU_Check( hCtx, cFlag == "aborted", "Abort: hijo detecto HixShouldAbort()", "aborted", ;
+   HixTU_Check( hCtx, cFlag != "completed", "Abort: hijo no completo bucle tras 504", "!= completed", ;
            iif( Empty( cFlag ), "(flag vacio)", cFlag ) )
 
    HIX_SetConfig( oCfgSave )

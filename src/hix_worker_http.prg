@@ -158,6 +158,12 @@ STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode )
          // Claim 3 / F2 — Content-Length > HIX_MAX_BODY_SIZE detectado en Read().
          HIX_ResponseRaw( oIO, hb_jsonEncode( { "error" => "Payload Too Large" } ), "json", 413, .F. )
 
+      ELSEIF oReq:nReadError == HIX_REQ_ERR_HEADERS_TOOLARGE
+
+         // [D14] Headers acumulados > HIX_MAX_HEADER_SIZE sin CRLFCRLF.
+         // Devolvemos 431 explícito en lugar de cerrar silenciosamente.
+         HIX_ResponseRaw( oIO, hb_jsonEncode( { "error" => _( "REQ_HEADERS_TOOLARGE_HTTP" ) } ), "json", 431, .F. )
+
       ENDIF
 
       lKeepAlive := .F.
@@ -198,6 +204,34 @@ STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode )
       lKeepAlive := .F.
       HIX_HandleWSUpgrade( oReq, cIP )
       RETURN .F.
+
+   ENDIF
+
+   // [D12] Pre-leer el body cuando sabemos que la ruta lo va a necesitar
+   // (POST/PUT/PATCH con Content-Length>0). Si llega truncado, emitir 400
+   // antes del dispatch: ningún handler debe recibir un body a medio
+   // llegar que pueda interpretar como válido (p.ej. JSON parseado parcial).
+   // ReadBody es idempotente — el handler luego hace su UJson/UPost sobre
+   // el cache sin coste doble. ContentLength <= 0 (GET/DELETE con body=0)
+   // pasa por este early return sin leer.
+   // [D17 v2.5.31] Extendido a cualquier método con CL>0. GET/DELETE con
+   // body truncado también se rechaza pre-dispatch: no queremos ejecutar
+   // el handler, responder OK, y luego cerrar la conexión por drain-fail
+   // (confusión de telemetría + cliente puede asumir que su body se
+   // procesó parcialmente).
+   IF oReq:ContentLength() > 0
+
+      oReq:ReadBody()
+
+      IF oReq:nReadError == HIX_REQ_ERR_TRUNCATED
+
+         lw( "400 Bad Request: body truncated, path=" + oReq:cPath + ;
+             " method=" + oReq:cMethod + " cl=" + hb_NToS( oReq:ContentLength() ) )
+         HIX_ResponseRaw( oIO, hb_jsonEncode( { "error" => _( "REQ_BODY_TRUNCATED_HTTP" ) } ), "json", 400, .F. )
+         lKeepAlive := .F.
+         RETURN .F.
+
+      ENDIF
 
    ENDIF
 
@@ -244,10 +278,14 @@ STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode )
       // ReadBody is idempotent (cached in ::cBody), so this is a no-op if
       // the handler already consumed it.
 
-      // [A3.1.1] usar == en lugar de $ — el operador $ comprueba substring,
-      // no membership: "T" $ "POST,PUT,PATCH" → .T. (falso positivo).
-      IF oReq:lKeepAlive .AND. ;
-         ( oReq:cMethod == "POST" .OR. oReq:cMethod == "PUT" .OR. oReq:cMethod == "PATCH" )
+      // [D17 v2.5.31] Drain para cualquier método cuando CL>0. Antes solo
+      // POST/PUT/PATCH; GET/DELETE con body enviado por un cliente raro o
+      // malicioso dejaban bytes pendientes que envenenaban la siguiente
+      // request en keep-alive. RFC 9110 §9.3 lo desaconseja pero no lo
+      // prohíbe, así que drenar + continuar es la lectura segura. Si el
+      // drain falla (trunc, timeout), ReadBody ya pone lKeepAlive=.F.
+      // (D12), así que el canal se cierra limpiamente.
+      IF oReq:lKeepAlive .AND. oReq:ContentLength() > 0
 
          oReq:ReadBody()
 
@@ -275,25 +313,46 @@ RETURN .T.
 
 // ============================================================
 // _HixHostAllowed — valida Host header contra server.allowed_hosts.
-// Lista vacía o no configurada => acepta todo (backward compat).
-// Formato de la lista: entradas separadas por coma o espacio.
-// El puerto del Host header se descarta antes de comparar.
-// Se admite "*" como comodín global y wildcards prefijo tipo
-// "*.example.com".
+// [H10] Antes: lista vacía aceptaba cualquier Host sin verificar
+// siquiera que el header tuviera caracteres legales. Ahora:
+//   1. Siempre valida el formato del Host (rechaza CRLF, control
+//      chars, comas, espacios internos — vectores de Host
+//      poisoning via cabeceras compuestas).
+//   2. Si server.strict_host = .T. y allowed_hosts está vacío,
+//      el servidor rechaza todo (fail-closed: el operador debe
+//      declarar la lista explícitamente).
+//   3. Si allowed_hosts está poblado se aplica la whitelist
+//      habitual (entradas separadas por coma/espacio, "*",
+//      "*.example.com").
 // ============================================================
 STATIC FUNCTION _HixHostAllowed( cHost )
 
    LOCAL cAllowed, aList, cItem, cHostLower, cItemLower, cSuffix
+   LOCAL lStrict
 
-   cAllowed := AllTrim( UConfig( "server", "allowed_hosts", "" ) )
+   cHostLower := Lower( AllTrim( hb_defaultValue( cHost, "" ) ) )
 
-   IF Empty( cAllowed )
+   // [H10] Validación de formato: cualquier byte fuera del set
+   // RFC 3986 reg-name (incluyendo '[' ']' ':' para IPv6/puerto)
+   // es una señal clara de Host malicioso. Rechazar antes de
+   // tocar la lista.
+   IF ! _HixHostFormatOk( cHostLower )
 
-      RETURN .T.
+      RETURN .F.
 
    ENDIF
 
-   cHostLower := Lower( AllTrim( hb_defaultValue( cHost, "" ) ) )
+   cAllowed := AllTrim( UConfig( "server", "allowed_hosts", "" ) )
+   lStrict  := hb_defaultValue( UConfig( "server", "strict_host", .F. ), .F. )
+
+   IF Empty( cAllowed )
+
+      // Backcompat: con strict_host=.F. y lista vacía, aceptar
+      // (tras haber validado el formato). strict_host=.T. →
+      // fail-closed: el operador debe declarar allowed_hosts.
+      RETURN ! lStrict
+
+   ENDIF
 
    IF ( "]" $ cHostLower ) .AND. Left( cHostLower, 1 ) == "["
 
@@ -337,3 +396,43 @@ STATIC FUNCTION _HixHostAllowed( cHost )
    NEXT
 
 RETURN .F.
+
+// ============================================================
+// [H10] HIX_HostCheckForTest — wrapper pública sobre
+// _HixHostAllowed para tests de regresión. NO usar en código
+// de aplicación; el worker invoca _HixHostAllowed directamente.
+// ============================================================
+FUNCTION HIX_HostCheckForTest( cHost )
+RETURN _HixHostAllowed( cHost )
+
+// ============================================================
+// [H10] _HixHostFormatOk — valida el formato del Host header.
+// Acepta caracteres de reg-name RFC 3986 (letras, dígitos, '-',
+// '.', '_', '~') + ':' para el puerto + '[' ']' para IPv6
+// literal. Rechaza vacío, control chars, CR, LF, espacio
+// interno, coma (Host duplicado/fusionado), '/'.
+// ============================================================
+STATIC FUNCTION _HixHostFormatOk( cHost )
+
+   LOCAL cAllowed := "abcdefghijklmnopqrstuvwxyz0123456789-._~:[]"
+   LOCAL i, cCh
+
+   IF Empty( cHost ) .OR. Len( cHost ) > 255
+
+      RETURN .F.
+
+   ENDIF
+
+   FOR i := 1 TO Len( cHost )
+
+      cCh := SubStr( cHost, i, 1 )
+
+      IF ! ( cCh $ cAllowed )
+
+         RETURN .F.
+
+      ENDIF
+
+   NEXT
+
+RETURN .T.

@@ -195,7 +195,12 @@ STATIC PROCEDURE _TestFileDestroy( hCtx, cDir )
    HixTU_Check( hCtx, File( cFile ), "SessFile T05: fichero existe antes destroy", ".T.", hb_CStr( File(cFile) ) )
    HIX_SessionDestroy( oCtx1 )
    cCookieLine := hb_HGetDef( oCtx1:oReq:hExtraHeaders, "Set-Cookie", "" )
-   HixTU_Check( hCtx, ! File( cFile ),               "SessFile T05: fichero borrado",    ".F.",      hb_CStr( File(cFile) ) )
+   // [A2] Destroy ahora deja tombstone (revoked=.T.) en vez de borrar,
+   // para rechazar Save stale tras logout. El fichero sigue existiendo
+   // pero sin "data" y marcado como revocado.
+   HixTU_Check( hCtx, HIX_SessionFileIsTombstoneForTest( cSid ), ;
+      "SessFile T05: fichero tombstone tras destroy", ".T.", ;
+      hb_CStr( HIX_SessionFileIsTombstoneForTest( cSid ) ) )
    HixTU_Check( hCtx, Empty( oCtx1:hData["_sid"] ),  "SessFile T05: SID vacio",          "",         oCtx1:hData["_sid"] )
    HixTU_Check( hCtx, "Max-Age=0" $ cCookieLine,     "SessFile T05: cookie expirada",    "Max-Age=0",cCookieLine )
    oCtx2   := _Ctx2( cSid )

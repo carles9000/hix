@@ -471,7 +471,11 @@ RETU NIL
 //  ---------------------------------------------------------
 STATIC FUNCTION _WdoCropSql( cSql )
 
-   LOCAL c := AllTrim( cSql )
+   //  [G14] Masking primero (preserva estructura), luego trim + collapse.
+   //  Antes de G14 la entrada "top-slow" guardaba el SQL raw — un query
+   //  con `WHERE email='x@y' AND token='sk_live_...'` dejaba las
+   //  credenciales en memoria + pintadas por `PrintReport()`.
+   LOCAL c := AllTrim( WDO_MaskSqlLiterals( cSql ) )
 
    c := StrTran( c, Chr( 13 ), " " )
    c := StrTran( c, Chr( 10 ), " " )

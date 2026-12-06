@@ -49,13 +49,10 @@ STATIC PROCEDURE _TestLoginOk( hCtx )
 
    LOCAL oMock, cLocation
 
-   _SetupFresh( "charly", "correcto-7" )
+   _SetupFresh( "charly", "correcto-7XYZ" )
+   HIX_AdminLoginAttemptsResetForTest()
 
-   oMock := TMockReq():New( "POST", "/hix-login", "" )
-   oMock:cBody := "user=charly&password=correcto-7"
-   oMock:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
-
-   HIX_AdminLoginPost( oMock )
+   oMock := _LoginWith( "charly", "correcto-7XYZ" )
 
    HixTU_Check( hCtx, oMock:nStatus == 302, ;
       "Admin: login OK → 302 redirect", "302", hb_NToS( oMock:nStatus ) )
@@ -78,13 +75,10 @@ STATIC PROCEDURE _TestLoginBadPassword( hCtx )
 
    LOCAL oMock
 
-   _SetupFresh( "charly", "correcto-7" )
+   _SetupFresh( "charly", "correcto-7XYZ" )
+   HIX_AdminLoginAttemptsResetForTest()
 
-   oMock := TMockReq():New( "POST", "/hix-login", "" )
-   oMock:cBody := "user=charly&password=incorrecto"
-   oMock:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
-
-   HIX_AdminLoginPost( oMock )
+   oMock := _LoginWith( "charly", "incorrecto" )
 
    HixTU_Check( hCtx, oMock:nStatus == 401, ;
       "Admin: password incorrecto → 401", "401", hb_NToS( oMock:nStatus ) )
@@ -98,13 +92,10 @@ STATIC PROCEDURE _TestLoginBadUser( hCtx )
 
    LOCAL oMock
 
-   _SetupFresh( "charly", "correcto-7" )
+   _SetupFresh( "charly", "correcto-7XYZ" )
+   HIX_AdminLoginAttemptsResetForTest()
 
-   oMock := TMockReq():New( "POST", "/hix-login", "" )
-   oMock:cBody := "user=otro&password=correcto-7"
-   oMock:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
-
-   HIX_AdminLoginPost( oMock )
+   oMock := _LoginWith( "otro", "correcto-7XYZ" )
 
    HixTU_Check( hCtx, oMock:nStatus == 401, ;
       "Admin: user incorrecto → 401", "401", hb_NToS( oMock:nStatus ) )
@@ -133,11 +124,8 @@ STATIC PROCEDURE _TestLegacyUpgrade( hCtx )
       "Legacy: estado inicial sin passhash", "no-key", ;
       iif( hb_HHasKey( hCfg[ "admin" ], "passhash" ), "PRESENT", "ok" ) )
 
-   oMock := TMockReq():New( "POST", "/hix-login", "" )
-   oMock:cBody := "user=charly&password=" + cPass
-   oMock:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
-
-   HIX_AdminLoginPost( oMock )
+   HIX_AdminLoginAttemptsResetForTest()
+   oMock := _LoginWith( "charly", cPass )
 
    // Login acepta la credencial legacy
    HixTU_Check( hCtx, oMock:nStatus == 302, ;
@@ -171,21 +159,12 @@ STATIC PROCEDURE _TestCookieValid( hCtx )
 
    LOCAL oMockLogin, oMockCheck, cCookie, aCookies, cSetCookie, cCookieVal
 
-   _SetupFresh( "charly", "correcto-7" )
+   _SetupFresh( "charly", "correcto-7XYZ" )
+   HIX_AdminLoginAttemptsResetForTest()
 
-   oMockLogin := TMockReq():New( "POST", "/hix-login", "" )
-   oMockLogin:cBody := "user=charly&password=correcto-7"
-   oMockLogin:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
+   oMockLogin := _LoginWith( "charly", "correcto-7XYZ" )
 
-   HIX_AdminLoginPost( oMockLogin )
-
-   // Extraer valor de Set-Cookie
-   cSetCookie := oMockLogin:hExtraHeaders[ "Set-Cookie" ]
-   IF ValType( cSetCookie ) == "A"
-      cSetCookie := cSetCookie[ 1 ]
-   ENDIF
-
-   cCookieVal := _ParseCookieValue( cSetCookie, "hix_admin" )
+   cCookieVal := _FindCookieVal( oMockLogin, "hix_admin" )
 
    HixTU_Check( hCtx, ! Empty( cCookieVal ), ;
       "Cookie: valor extraído tras login", "non-empty", ;
@@ -211,20 +190,12 @@ STATIC PROCEDURE _TestCookieTampered( hCtx )
 
    LOCAL oMockLogin, oMockCheck, cSetCookie, cCookieVal, cTampered, aParts
 
-   _SetupFresh( "charly", "correcto-7" )
+   _SetupFresh( "charly", "correcto-7XYZ" )
+   HIX_AdminLoginAttemptsResetForTest()
 
-   oMockLogin := TMockReq():New( "POST", "/hix-login", "" )
-   oMockLogin:cBody := "user=charly&password=correcto-7"
-   oMockLogin:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
-
-   HIX_AdminLoginPost( oMockLogin )
-
-   cSetCookie := oMockLogin:hExtraHeaders[ "Set-Cookie" ]
-   IF ValType( cSetCookie ) == "A"
-      cSetCookie := cSetCookie[ 1 ]
-   ENDIF
-
-   cCookieVal := _ParseCookieValue( cSetCookie, "hix_admin" )
+   oMockLogin := _LoginWith( "charly", "correcto-7XYZ" )
+   cCookieVal := _FindCookieVal( oMockLogin, "hix_admin" )
+   HB_SYMBOL_UNUSED( cSetCookie )
 
    // Mutar el último char del hash (hex) → firma inválida
    aParts := hb_ATokens( cCookieVal, ":" )
@@ -282,6 +253,48 @@ STATIC PROCEDURE _SetupFresh( cUser, cPass )
    HIX_AdminSetupApi( oMock )
 
 RETURN
+
+STATIC FUNCTION _LoginWith( cUser, cPass )
+
+   LOCAL oGet, oPost, cCsrf
+
+   oGet := TMockReq():New( "GET", "/hix-login", "" )
+   HIX_AdminLoginGet( oGet )
+   cCsrf := _FindCookieVal( oGet, "hix_csrf_login" )
+
+   oPost := TMockReq():New( "POST", "/hix-login", "" )
+   oPost:cBody := "user=" + cUser + "&password=" + cPass + "&_csrf=" + cCsrf
+   oPost:hHeaders[ "content-type" ] := "application/x-www-form-urlencoded"
+   oPost:hHeaders[ "cookie" ]       := "hix_csrf_login=" + cCsrf
+
+   HIX_AdminLoginPost( oPost )
+
+RETURN oPost
+
+STATIC FUNCTION _FindCookieVal( oMock, cName )
+
+   LOCAL xRaw, aLines, cLine, cPfx, nEnd
+   LOCAL cVal := ""
+
+   IF ! hb_HHasKey( oMock:hExtraHeaders, "Set-Cookie" )
+      RETURN ""
+   ENDIF
+   xRaw := oMock:hExtraHeaders[ "Set-Cookie" ]
+   aLines := iif( ValType( xRaw ) == "A", xRaw, { xRaw } )
+   cPfx := Lower( cName ) + "="
+
+   FOR EACH cLine IN aLines
+      IF Left( Lower( cLine ), Len( cPfx ) ) == cPfx
+         cVal := SubStr( cLine, Len( cPfx ) + 1 )
+         nEnd := At( ";", cVal )
+         IF nEnd > 0
+            cVal := Left( cVal, nEnd - 1 )
+         ENDIF
+         EXIT
+      ENDIF
+   NEXT
+
+RETURN AllTrim( cVal )
 
 // Extrae el valor de un Set-Cookie para un nombre dado.
 // cSetCookie: "hix_admin=123:abc; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600"

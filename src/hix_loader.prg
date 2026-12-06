@@ -83,16 +83,12 @@ FUNCTION HIX_Loaders()
          hItem  := { => }
          cFile := aItem[ F_NAME ]
 
-
-         // Si ! exiteix hrb o hrb mes vell que el prg -> compilo
-
          cFileHrb := cCacheDir + HB_FNameExtSet( cFile ) + '.hrb'
 
-         aInfo := Directory( cFileHrb )
-
-         // Si HRB no existe, compilamos prg
-
-         IF empty( aInfo )
+         // [C5] Recompilar si cache no existe, sidecar falta, hash del
+         // .prg ha cambiado, o hash del .hrb ha sido alterado in-situ.
+         // No hay fallback a mtime — SHA256 es autoridad.
+         IF ! HIX_HrbCacheValid( cDir + cFile, cFileHrb )
 
             IF ! HIX_LoaderCompile( cDir, cCacheDir, cFile, @hItem, lCacheDisk )
 
@@ -100,35 +96,26 @@ FUNCTION HIX_Loaders()
 
             ENDIF
 
-         ELSE
-            // Si HRB es mas viejo que prg -> compilamos (mtime-only, como views)
-
-            IF dtos( aInfo[ 1 ][ F_DATE ] ) + aInfo[ 1 ][ F_TIME ] < dtos( aItem[ F_DATE ] ) + aItem[ F_TIME ]
-
-               IF  ! HIX_LoaderCompile( cDir, cCacheDir, cFile, @hItem, lCacheDisk )
-
-                  Aadd( aWork, hItem  )
-
-               ENDIF
-
-            ENDIF
-
          ENDIF
-
 
       NEXT
 
-      // Read HRB's desde el cache
-
-      aFiles   := Directory( cCacheDir + "*.hrb" )
-
+      // [C5] Enumeramos SOLO desde .prg: cada hItem toma su .hrb a traves
+      // de HIX_HrbCacheValid. .hrb huerfanos (sin .prg) se descartan y se
+      // borran, impidiendo que un attacker con write en .cached/loaders/
+      // inyecte codigo sin dejar fuente visible en www/loaders/.
       FOR EACH aItem IN aFiles
 
-         cFile := aItem[ F_NAME ]
+         cFile    := aItem[ F_NAME ]
+         cFileHrb := cCacheDir + HB_FNameExtSet( cFile ) + '.hrb'
 
-         hItem := {  'file' => cFile, ;
+         IF ! HIX_HrbCacheValid( cDir + cFile, cFileHrb )
+            LOOP
+         ENDIF
+
+         hItem := {  'file' => HB_FNameExtSet( cFile ) + '.hrb', ;
             'msg' => '', ;
-            'oHrb' =>  hb_Memoread( cCacheDir + cFile ), ;
+            'oHrb' =>  hb_Memoread( cFileHrb ), ;
             'pSym' =>  NIL, ;
             'process' => .F., ;
             'loaded' => .F., ;
@@ -138,6 +125,9 @@ FUNCTION HIX_Loaders()
          Aadd( aWork, hItem )
 
       NEXT
+
+      // [C5] Purga de .hrb huerfanos (no respaldados por .prg actual).
+      _HixLoaderPurgeOrphanHrbs( cDir, cCacheDir )
 
    ELSE
 
@@ -372,16 +362,19 @@ STATIC FUNCTION _HixLoaderPurgeLegacy( cDir )
 
    LOCAL aList, aItem, nCount := 0
 
+   // [F4] Usar HIX_SafeErase para que el guard rechace paths fuera
+   // de HIX_AppRoot() / no-whitelisted — defense in depth frente a
+   // una mala configuracion de cDir que apunte a un sistema fuera.
    aList := Directory( cDir + "*.hrb" )
    FOR EACH aItem IN aList
-      IF FErase( cDir + aItem[ F_NAME ] ) == 0
+      IF HIX_SafeErase( cDir + aItem[ F_NAME ] )
          nCount++
       ENDIF
    NEXT
 
    aList := Directory( cDir + "*.hrb.md5" )
    FOR EACH aItem IN aList
-      IF FErase( cDir + aItem[ F_NAME ] ) == 0
+      IF HIX_SafeErase( cDir + aItem[ F_NAME ] )
          nCount++
       ENDIF
    NEXT
@@ -389,6 +382,33 @@ STATIC FUNCTION _HixLoaderPurgeLegacy( cDir )
    IF nCount > 0
       l( "Loaders: purgados " + hb_NToS( nCount ) + ;
          " artefactos legacy de " + cDir )
+   ENDIF
+
+RETURN nCount
+
+// [C5] Borra .hrb y .hrb.hash de cCacheDir cuyo .prg no existe ya en cDir.
+// Protege contra inyeccion por drop de .hrb en el cache dir sin fuente.
+STATIC FUNCTION _HixLoaderPurgeOrphanHrbs( cDir, cCacheDir )
+
+   LOCAL aList, aItem, cFile, cBase, nCount := 0
+
+   // [F4] HIX_SafeErase para los purgados de orphan hrbs — bloquea
+   // cualquier cCacheDir que no este bajo root (defense in depth).
+   aList := Directory( cCacheDir + "*.hrb" )
+   FOR EACH aItem IN aList
+      cFile := aItem[ F_NAME ]
+      cBase := HB_FNameExtSet( cFile, ".prg" )
+      IF ! hb_FileExists( cDir + cBase )
+         IF HIX_SafeErase( cCacheDir + cFile )
+            nCount++
+         ENDIF
+         HIX_SafeErase( cCacheDir + cFile + ".hash" )
+      ENDIF
+   NEXT
+
+   IF nCount > 0
+      lw( "Loaders: purgados " + hb_NToS( nCount ) + ;
+          " .hrb huerfanos de " + cCacheDir )
    ENDIF
 
 RETURN nCount
@@ -431,12 +451,79 @@ STATIC FUNCTION HIX_LoaderCompile( cDir, cCacheDir, cFile, hItem, lCacheDisk )
    cFileNoExt := HB_FNameExtSet( cFile )
 
    IF lCacheDisk
-      // Guardamos el .hrb en .cached/loaders/ (misma convencion que views).
-      // Invalidacion por mtime: no sidecar, no hash.
-      hb_memowrit( cCacheDir + cFileNoExt + '.hrb', oHrb )
+      // [C5] Persistimos .hrb + sidecar .hrb.hash (SHA256 prg|SHA256 hrb).
+      // La verificacion detecta tampering del .hrb, modificaciones del .prg
+      // y .hrb huerfanos sin fuente.
+      HIX_HrbCacheWrite( cDir + cFile, cCacheDir + cFileNoExt + '.hrb', oHrb )
    ENDIF
 
    RETU .T.
+
+// ============================================================
+// [C5] HIX_HrbCacheWrite — persiste el .hrb y su sidecar .hash
+// con el formato "<sha256(prg_content)>|<sha256(hrb_bytes)>".
+// ============================================================
+FUNCTION HIX_HrbCacheWrite( cPrgPath, cHrbPath, oHrb )
+
+   LOCAL cHash
+
+   IF ValType( cPrgPath ) != "C" .OR. ValType( cHrbPath ) != "C" .OR. ValType( oHrb ) != "C"
+      RETURN .F.
+   ENDIF
+
+   IF ! hb_FileExists( cPrgPath )
+      RETURN .F.
+   ENDIF
+
+   hb_MemoWrit( cHrbPath, oHrb )
+
+   cHash := hb_SHA256( hb_MemoRead( cPrgPath ) ) + "|" + hb_SHA256( oHrb )
+   hb_MemoWrit( cHrbPath + ".hash", cHash )
+
+RETURN .T.
+
+// ============================================================
+// [C5] HIX_HrbCacheValid — devuelve .T. si el cache es coherente:
+// (1) cPrgPath existe, (2) cHrbPath existe, (3) sidecar .hash existe,
+// (4) el sidecar matchea sha256(.prg) y sha256(.hrb) actuales.
+// Rechaza .hrb huerfanos (sin fuente), .prg modificados tras compile,
+// y .hrb modificados in-situ en el cache.
+// ============================================================
+FUNCTION HIX_HrbCacheValid( cPrgPath, cHrbPath )
+
+   LOCAL cHash, aParts, cPrg, cHrbBytes
+
+   IF ValType( cPrgPath ) != "C" .OR. ValType( cHrbPath ) != "C"
+      RETURN .F.
+   ENDIF
+
+   IF ! hb_FileExists( cPrgPath ) .OR. ! hb_FileExists( cHrbPath )
+      RETURN .F.
+   ENDIF
+
+   IF ! hb_FileExists( cHrbPath + ".hash" )
+      RETURN .F.
+   ENDIF
+
+   cHash  := hb_MemoRead( cHrbPath + ".hash" )
+   aParts := hb_ATokens( cHash, "|" )
+
+   IF Len( aParts ) != 2
+      RETURN .F.
+   ENDIF
+
+   cPrg      := hb_MemoRead( cPrgPath )
+   cHrbBytes := hb_MemoRead( cHrbPath )
+
+   IF ! HIX_ConstantEq( aParts[ 1 ], hb_SHA256( cPrg ) )
+      RETURN .F.
+   ENDIF
+
+   IF ! HIX_ConstantEq( aParts[ 2 ], hb_SHA256( cHrbBytes ) )
+      RETURN .F.
+   ENDIF
+
+RETURN .T.
 
 // -------------------------------------------- //
 

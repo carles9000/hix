@@ -226,7 +226,7 @@ RETURN nLoaded
 STATIC FUNCTION _MwApplySession( hSetup )
 
    LOCAL hSess, cCookie, nTtl, nMax, cStorage, cPath
-   LOCAL cPrefix, lCrypt, cSeed, nGcDays
+   LOCAL cPrefix, lCrypt, cSeed, nGcDays, nGcIntervalS
 
    hSess := _MwHGet( hSetup, "session", NIL )
 
@@ -247,16 +247,20 @@ STATIC FUNCTION _MwApplySession( hSetup )
    // payloads stayed in plaintext on disk (v2.4.3 — portado de lediz/enhance).
    cPrefix := UConfig( "session", "prefix",  "" )
    cSeed   := UConfig( "session", "seed",    "" )
-   lCrypt  := ( UConfig( "session", "crypt", .F. ) == .T. )
+   // [A12] default .T. — cifrado por defecto si el usuario no lo ha definido.
+   lCrypt  := ( UConfig( "session", "crypt", .T. ) == .T. )
    nGcDays := UConfig( "session", "gc_days", 0 )
+   // [A12] gc_interval_s — hilo periódico de GC. 0 = deshabilitado.
+   nGcIntervalS := UConfig( "session", "gc_interval_s", -1 )
 
    IF Empty( cPrefix ) ; cPrefix := NIL ; ENDIF   // NIL preserva el prefijo built-in
    IF Empty( cSeed   ) ; cSeed   := NIL ; ENDIF   // NIL -> HIX_KeyGet("session")
 
-   HIX_MwSessionSetup( cCookie, nTtl, nMax, cStorage, cPath, cPrefix, lCrypt, cSeed, nGcDays )
+   HIX_MwSessionSetup( cCookie, nTtl, nMax, cStorage, cPath, cPrefix, lCrypt, cSeed, nGcDays, NIL, nGcIntervalS )
    HIX_BootLogAdd( "middlewares", "config", .T., ;
       "session: cookie=" + cCookie + " ttl=" + hb_NToS( nTtl ) + ;
-      " storage=" + cStorage + " crypt=" + iif( lCrypt, "yes", "no" ) )
+      " storage=" + cStorage + " crypt=" + iif( lCrypt, "yes", "no" ) + ;
+      " gc_int=" + hb_NToS( nGcIntervalS ) )
 
 RETURN NIL
 
@@ -288,7 +292,7 @@ RETURN NIL
 // ============================================================
 STATIC FUNCTION _MwApplyCors( hSetup )
 
-   LOCAL hCors, cOrigin, cMethods, cHeaders
+   LOCAL hCors, cOrigin, cMethods, cHeaders, lStrict, xStrict
 
    hCors := _MwHGet( hSetup, "cors", NIL )
 
@@ -301,7 +305,11 @@ STATIC FUNCTION _MwApplyCors( hSetup )
    cOrigin  := _MwHGet( hCors, "origin",  "" )
    cMethods := _MwHGet( hCors, "methods", "" )
    cHeaders := _MwHGet( hCors, "headers", "" )
-   HIX_MwCorsSetup( cOrigin, cMethods, cHeaders )
+   // [H8] strict_preflight (opcional): opt-in para no cortar la cadena
+   // en preflight OPTIONS (permite que rate-limit se aplique).
+   xStrict  := _MwHGet( hCors, "strict_preflight", NIL )
+   lStrict  := iif( ValType( xStrict ) == "L", xStrict, NIL )
+   HIX_MwCorsSetup( cOrigin, cMethods, cHeaders, lStrict )
    HIX_BootLogAdd( "middlewares", "config", .T., ;
       "cors: origin=" + cOrigin + " methods=" + cMethods )
 

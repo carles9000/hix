@@ -564,6 +564,7 @@ METHOD FetchAll( lAssoc, aNoEscape ) CLASS WDO_MySqlStmtBin
 
    LOCAL aData := {}
    LOCAL xRow
+   LOCAL nMax  := WDO_FetchMaxRows()  //  [G14]
 
    __defaultNIL( @lAssoc,    .F. )
    __defaultNIL( @aNoEscape, {}  )
@@ -571,10 +572,18 @@ METHOD FetchAll( lAssoc, aNoEscape ) CLASS WDO_MySqlStmtBin
    IF lAssoc
       DO WHILE ( xRow := ::Fetch_Assoc( aNoEscape ) ) != NIL
          AAdd( aData, xRow )
+         IF nMax > 0 .AND. Len( aData ) >= nMax
+            WDO_FetchMaxRowsWarn( "MySQL(bin)", nMax, Len( aData ), ::cSql )
+            EXIT
+         ENDIF
       ENDDO
    ELSE
       DO WHILE ( xRow := ::Fetch( aNoEscape ) ) != NIL
          AAdd( aData, xRow )
+         IF nMax > 0 .AND. Len( aData ) >= nMax
+            WDO_FetchMaxRowsWarn( "MySQL(bin)", nMax, Len( aData ), ::cSql )
+            EXIT
+         ENDIF
       ENDDO
    ENDIF
 
@@ -588,7 +597,17 @@ RETU aData
 //	-------------------------------------------------------  //
 METHOD Close() CLASS WDO_MySqlStmtBin
 
+   LOCAL nPos
+
    IF ::lClosed ; RETU NIL ; ENDIF
+
+   //  [G15] Desregistrar del aLiveStmts de la conn.
+   IF ::oConn != NIL .AND. ::oConn:aLiveStmts != NIL
+      nPos := AScan( ::oConn:aLiveStmts, {| x | x == SELF } )
+      IF nPos > 0
+         hb_ADel( ::oConn:aLiveStmts, nPos, .T. )
+      ENDIF
+   ENDIF
 
    //  Release stored resultset first (if any) -- frees server-side cursor
    //  buffers before stmt_close.

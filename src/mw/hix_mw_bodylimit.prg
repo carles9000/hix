@@ -80,7 +80,14 @@ RETURN {| oCtx | _HixMwBodyLimitRun( oCtx, nMax ) }
 
 STATIC FUNCTION _HixMwBodyLimitRun( oCtx, nMax )
 
-   LOCAL nLen := Val( oCtx:oReq:Header( "content-length", "0" ) )
+   // [H11] Usar ContentLength() (parser estricto _HixParseContentLength)
+   // en lugar de Val() sobre el header: Val("10abc") devolvía 10 y dejaba
+   // pasar cargas con Content-Length no numérico. En HEAD la ruta normal
+   // ya rechaza con 400 en Read() (hix_request.prg F2), pero manteniendo
+   // Val aquí dejaba una trampa abierta para callers que inyectaran el
+   // request a mano (tests, MWs factory). Transfer-Encoding: chunked se
+   // rechaza upstream con 501 (HIX_REQ_ERR_TE_UNSUPPORTED).
+   LOCAL nLen := oCtx:oReq:ContentLength()
 
    IF nLen > nMax
 

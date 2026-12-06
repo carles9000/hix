@@ -550,8 +550,8 @@ FUNCTION UGetConfig( cSection, cKey )
 
 RETURN HIX_GetConfig( cSection, cKey )
 
-// Get Current Environment (dev/prod)
-FUNCTION UEnv()  ; RETURN UConfig( "app", "env", "dev" )
+// Get Current Environment (dev/prod). [F7] Default "prod" fail-closed.
+FUNCTION UEnv()  ; RETURN UConfig( "app", "env", "prod" )
 FUNCTION UProd() ; RETURN UConfig( "app", "env", "prod" )
 
 // Check if Environment is Development

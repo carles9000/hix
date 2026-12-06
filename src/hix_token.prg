@@ -27,8 +27,11 @@ FUNCTION HIX_TokenSetSecret( cSecret )
 RETURN NIL
 
 // ============================================================
+// [C2] No fallback — a published default lets anyone mint tokens for
+// a misconfigured instance. Return "" so HIX_TokenMake/Valid fails
+// loudly instead of signing with a public secret.
 FUNCTION HIX_TokenGetSecret()
-RETURN HIX_KeyGet( "token", "H!x@TOKEN@2026" )
+RETURN HIX_KeyGet( "token", "" )
 
 // ============================================================
 // HIX_TokenGenRandom -- nLen-char alphanumeric token derived from
@@ -53,10 +56,11 @@ FUNCTION HIX_TokenGenRandom( nLen )
    nCount := s_nTokCounter
    hb_mutexUnlock( s_mtxTokCtr )
 
+   // [H13] Fuente de entropía: OS CSPRNG (HIX_EntropyChunk → RAND_bytes).
    cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
            hb_NToS( hb_MilliSeconds()                 ) + ":" + ;
            hb_NToS( nCount                            ) + ":" + ;
-           hb_NToS( hb_RandomInt( 0, 2147483647 )     )
+           HIX_EntropyChunk()
 
    cChars  := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
    cResult := ""

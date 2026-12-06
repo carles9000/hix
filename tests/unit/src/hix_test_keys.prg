@@ -190,13 +190,24 @@ STATIC PROCEDURE _TestKeysPrecedence( hCtx )
    HixTU_Check( hCtx, cCsrf != cJwt, ;
       "Keys T22: generated keys differ per slot", "different", "equal" )
 
-   // --- Case C: generated keys do NOT persist (reset wipes them) ---
+   // --- Case C: [A11] generated keys now persist to .hix-keys.json;
+   //     reset+reload reads them back. Deleting the file forces regen. ---
    cGenCsrf := cCsrf
+
    HIX_KeysReset()
    HIX_KeysLoadFromAppConfig()
 
+   HixTU_Check( hCtx, HIX_KeyGet( "csrf" ) == cGenCsrf, ;
+      "Keys T23: [A11] reset+reload reads persisted key from disk", ;
+      "same (from disk)", "different" )
+
+   HIX_KeysReset()
+   IF File( ".hix-keys.json" ) ; FErase( ".hix-keys.json" ) ; ENDIF
+   HIX_KeysLoadFromAppConfig()
+
    HixTU_Check( hCtx, HIX_KeyGet( "csrf" ) != cGenCsrf, ;
-      "Keys T23: regenerated key is different after reset", "different", "equal" )
+      "Keys T23b: [A11] reload after deleting disk file → new key", ;
+      "different", "same" )
 
    // --- Case D: empty HIX_KeySet value should let config.json win ---
    HIX_KeysReset()

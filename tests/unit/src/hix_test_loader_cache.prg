@@ -188,14 +188,16 @@ STATIC PROCEDURE _LcCasePurgeLegacy( hCtx )
 RETURN
 
 // ------------------------------------------------------------
-// Case C: when the cached .hrb is older than the source .prg, the
-// loader must recompile and overwrite the cached copy.
+// Case C: [C5] invalidation por SHA256 sidecar, no por mtime.
+// Si el sidecar .hrb.hash desaparece, la siguiente pasada debe
+// recompilar y regenerarlo. Backdating el .hrb ya no basta: el
+// nuevo contrato es content-based, no time-based.
 // ------------------------------------------------------------
 STATIC PROCEDURE _LcCaseMtimeRecompile( hCtx )
 
    LOCAL hBackup
-   LOCAL cHrbCache := _LcCacheDir() + "_hixtest_loader_cache_dummy.hrb"
-   LOCAL tOld      := hb_DateTime() - 1  /* 1 day ago */
+   LOCAL cHrbCache  := _LcCacheDir() + "_hixtest_loader_cache_dummy.hrb"
+   LOCAL cHashFile  := cHrbCache + ".hash"
    LOCAL aInfoPre, aInfoPost
    LOCAL lRecompiled
 
@@ -203,26 +205,30 @@ STATIC PROCEDURE _LcCaseMtimeRecompile( hCtx )
    _LcMakeTree()
 
    hBackup := _LcPatchConfig()
-   HIX_Loaders()   // first pass — creates the cached hrb
+   HIX_Loaders()   // first pass — creates the cached hrb + sidecar
 
    HixTU_Check( hCtx, hb_FileExists( cHrbCache ), ;
       "LoaderCache C: hrb compilado en primera pasada", ;
       ".T.", hb_ValToStr( hb_FileExists( cHrbCache ) ) )
 
-   // Backdate the cached hrb so its mtime is older than the .prg.
-   hb_vfTimeSet( cHrbCache, tOld )
+   HixTU_Check( hCtx, hb_FileExists( cHashFile ), ;
+      "LoaderCache C: sidecar .hash creado", ;
+      ".T.", hb_ValToStr( hb_FileExists( cHashFile ) ) )
+
+   // Borrar el sidecar simula una cache corrupta: la validacion falla
+   // y HIX_Loaders debe recompilar y regenerar el .hash.
+   HIX_SafeErase( cHashFile )
    aInfoPre := Directory( cHrbCache )
 
-   // Second pass: mtime mismatch must trigger recompile.
    HIX_Loaders()
    aInfoPost := Directory( cHrbCache )
 
-   lRecompiled := ! Empty( aInfoPost ) .AND. ;
-      ( DToS( aInfoPost[ 1 ][ F_DATE ] ) + aInfoPost[ 1 ][ F_TIME ] ) > ;
+   lRecompiled := hb_FileExists( cHashFile ) .AND. ! Empty( aInfoPost ) .AND. ;
+      ( DToS( aInfoPost[ 1 ][ F_DATE ] ) + aInfoPost[ 1 ][ F_TIME ] ) >= ;
       ( DToS( aInfoPre[  1 ][ F_DATE ] ) + aInfoPre[  1 ][ F_TIME ] )
 
    HixTU_Check( hCtx, lRecompiled, ;
-      "LoaderCache C: hrb antiguo recompilado por mtime", ;
+      "LoaderCache C: sidecar borrado -> recompile + sidecar regenerado", ;
       ".T.", hb_ValToStr( lRecompiled ) )
 
    HIX_SetConfig( hBackup )

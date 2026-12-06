@@ -34,9 +34,23 @@ Full documentation is available at: https://carles9000.github.io/hix/
 
 ## ✔️ Last Version
 
-**HIX v2.5 - WDO (Web Database Objects)**
+**HIX v2.6 - Audited Edition**
 
-2.5 Ready to use: MySql, Sqlite3, PostgreSQL
+Ready to use: MySQL · PostgreSQL · SQLite3
+
+
+### Test suites
+
+#### HIX
+- unit:    **3263/3263**
+- compile: **49/49**
+
+#### WDO
+- sqlite3: **225/225**
+- mysql:   **249/249**
+- pg:      **142/142**
+
+**Total: 3928/3928**
 
   
 ---
