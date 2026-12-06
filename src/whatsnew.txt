@@ -1,5 +1,8 @@
 2.6    Audited Edition: version bump closing audit dea924d (2026-11-25).
-       118/121 risks fixed, 3 deferred. See changes/2.6.md.
+       118/121 risks fixed, 3 deferred. Bug fix: WS connection dropped
+       after ~1s idle (THixIO:Read timeout misread as socket error).
+       ping_interval_s/ping_timeout_s parametrizable in pool_ws.
+       See changes/2.6.md.
 2.5.81 WDO MySQL SSL/TLS verify-ca: fix mysql_ssl_set empty→NULL; use
        libmariadb64 for OpenSSL-3 certs; pool propagates SSL params.
        SSL-05/SSL-07 PASS. make_ssl_certs.bat + README_ssl.md. 249/249.

@@ -177,8 +177,13 @@ METHOD Read( nBytes, nTimeout ) CLASS THixIO
          nRead  := hb_socketRecv( ::hSocket, @cChunk, nBytes - nGot, 0, nTimeout )
 
          IF nRead < 0
-            ::lConnClosed := .T.
-            EXIT      // error o timeout del recv
+            // A timeout with no bytes is not a closed connection — the peer
+            // is simply idle. Only mark closed on a real socket error or on
+            // a partial read that timed out (nGot>0 means a broken frame).
+            IF hb_socketGetError() != HB_SOCKET_ERR_TIMEOUT .OR. nGot > 0
+               ::lConnClosed := .T.
+            ENDIF
+            EXIT
          ELSEIF nRead == 0
             ::lConnClosed := .T.   // [B1.W4] FIN: peer cerró limpio
             EXIT
