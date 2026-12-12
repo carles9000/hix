@@ -2,8 +2,8 @@
   File ......: ucurl.prg
   Author.....: Charly 9000
   Created....: 2026-05-12
-  Modified...: 2026-08-31
-  Version....: 1.1.0
+  Modified...: 2026-12-11
+  Version....: 1.2.0
   Description: HTTP client class wrapping hbcurl.
   Usage      : o := UCurl():New( cUrl, hFields, cMethod, hOptions )
                o:AddHeader( "Authorization: Bearer ..." )
@@ -15,9 +15,16 @@
                - hOptions is a pass-through hash of HB_CURLOPT_* to raw
                  curl_easy_setopt() calls (except URL / verb / body /
                  headers which are set explicitly).
-               - Default SSL_VERIFYPEER/HOST is .F. for backward compat
-                 with existing self-signed callers (connector.prg).
-                 Override via hOptions[ HB_CURLOPT_SSL_VERIFYPEER ] := .T.
+               - SSL verification is ON by default in every method
+                 (Run, PostJson, Download, Upload): VERIFYPEER = .T.
+                 and VERIFYHOST = 2. Opt-out explicitly per instance
+                 via hOptions[ HB_CURLOPT_SSL_VERIFYPEER ] := .F. and
+                 hOptions[ HB_CURLOPT_SSL_VERIFYHOST ] := 0.
+                 Custom CA store: hOptions[ HB_CURLOPT_CAINFO ] or
+                 hOptions[ HB_CURLOPT_CAPATH ].
+               - Download() with FOLLOWLOCATION restricts redirects
+                 to HTTPS when the original URL is HTTPS (prevents
+                 silent HTTPS->HTTP downgrade).
  -----------------------------------------------------------*/
 #include "hbcurl.ch"
 #include "hbclass.ch"
@@ -115,7 +122,6 @@ METHOD Run() CLASS UCurl
     LOCAL cQs
     LOCAL nRet
     LOCAL nTimeout
-    LOCAL xKey, xVal
 
     // Reset per-request state (headers stay: user builds them before Run)
     ::cResponse := ''
@@ -160,29 +166,11 @@ METHOD Run() CLASS UCurl
     curl_easy_setopt( ::hCurl, HB_CURLOPT_HTTPHEADER, ::aHeaders )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_WRITEFUNCTION, NIL )
 
-    // Defaults SSL (compat) — overridable by hOptions
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYPEER, .F. )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYHOST, .F. )
+    // Secure TLS defaults + custom CA (opt-out via hOptions)
+    _UCurlApplySsl( ::hCurl, ::hOptions )
 
-    // Pass-through: keys must be numeric HB_CURLOPT_* constants.
-    // Legacy string keys are ignored (only 'HB_CURLOPT_TIMEOUT'
-    // was ever wired up historically and is already applied above).
-    FOR EACH xKey IN hb_HKeys( ::hOptions )
-        IF ! HB_ISNUMERIC( xKey ) ; LOOP ; ENDIF
-        DO CASE
-        CASE xKey == HB_CURLOPT_URL
-        CASE xKey == HB_CURLOPT_POSTFIELDS
-        CASE xKey == HB_CURLOPT_HTTPHEADER
-        CASE xKey == HB_CURLOPT_POST
-        CASE xKey == HB_CURLOPT_HTTPGET
-        CASE xKey == HB_CURLOPT_CUSTOMREQUEST
-        CASE xKey == HB_CURLOPT_TIMEOUT
-            // Already applied
-        OTHERWISE
-            xVal := ::hOptions[ xKey ]
-            curl_easy_setopt( ::hCurl, xKey, xVal )
-        ENDCASE
-    NEXT
+    // Pass-through numeric HB_CURLOPT_* (skip already-applied + SSL)
+    _UCurlApplyPassThrough( ::hCurl, ::hOptions )
 
     curl_easy_setopt( ::hCurl, HB_CURLOPT_DL_BUFF_SETUP )
 
@@ -313,8 +301,8 @@ METHOD PostJson( cUrl, xData ) CLASS UCurl
     curl_easy_setopt( ::hCurl, HB_CURLOPT_POST, 1 )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_POSTFIELDS, cBody )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_HTTPHEADER, ::aHeaders )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYPEER, .F. )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYHOST, .F. )
+    _UCurlApplySsl( ::hCurl, ::hOptions )
+    _UCurlApplyPassThrough( ::hCurl, ::hOptions )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_DL_BUFF_SETUP )
 
     i := curl_easy_perform( ::hCurl )
@@ -453,9 +441,14 @@ METHOD Download( cUrl, cLocalPath ) CLASS UCurl
     curl_easy_setopt( ::hCurl, HB_CURLOPT_TIMEOUT, nTimeout )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_HTTPGET, 1 )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_HTTPHEADER, ::aHeaders )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYPEER, .F. )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYHOST, .F. )
+    _UCurlApplySsl( ::hCurl, ::hOptions )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_FOLLOWLOCATION, .T. )
+    // If original URL is HTTPS, forbid downgrade to HTTP on redirects.
+    // CURLPROTO_HTTPS == 4 (libcurl numeric mask).
+    IF Lower( Left( AllTrim( ::cUrl ), 8 ) ) == "https://"
+        curl_easy_setopt( ::hCurl, HB_CURLOPT_REDIR_PROTOCOLS, 4 )
+    ENDIF
+    _UCurlApplyPassThrough( ::hCurl, ::hOptions )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_DL_FILE_SETUP, cLocalPath )
 
     nRet := curl_easy_perform( ::hCurl )
@@ -514,8 +507,8 @@ METHOD Upload( cUrl, cLocalPath, cMethod ) CLASS UCurl
     curl_easy_setopt( ::hCurl, HB_CURLOPT_URL, ::cUrl )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_TIMEOUT, nTimeout )
     curl_easy_setopt( ::hCurl, HB_CURLOPT_HTTPHEADER, ::aHeaders )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYPEER, .F. )
-    curl_easy_setopt( ::hCurl, HB_CURLOPT_SSL_VERIFYHOST, .F. )
+    _UCurlApplySsl( ::hCurl, ::hOptions )
+    _UCurlApplyPassThrough( ::hCurl, ::hOptions )
 
     IF cMethod == "POST"
         // Raw POST body from file: read whole thing (hbcurl doesn't
@@ -584,3 +577,72 @@ STATIC FUNCTION _UCurlValToStr( xValue )
     ENDCASE
 
 RETURN cRet
+
+//  --------------------------------------------------------- //
+// Apply secure TLS defaults — VERIFYPEER=.T. and VERIFYHOST=2
+// are the baseline. hOptions may override (opt-out) and may
+// provide a custom CA store via HB_CURLOPT_CAINFO / CAPATH.
+// hbcurl maps VERIFYPEER as BOOL and VERIFYHOST as int.
+//  --------------------------------------------------------- //
+
+STATIC FUNCTION _UCurlApplySsl( hCurl, hOptions )
+
+    LOCAL lPeer  := hb_HGetDef( hOptions, HB_CURLOPT_SSL_VERIFYPEER, .T. )
+    LOCAL nHost  := hb_HGetDef( hOptions, HB_CURLOPT_SSL_VERIFYHOST, 2 )
+    LOCAL cCaInfo, cCaPath
+
+    IF ! HB_ISLOGICAL( lPeer ) ; lPeer := .T. ; ENDIF
+    IF ! HB_ISNUMERIC( nHost ) ; nHost := 2   ; ENDIF
+
+    curl_easy_setopt( hCurl, HB_CURLOPT_SSL_VERIFYPEER, lPeer )
+    curl_easy_setopt( hCurl, HB_CURLOPT_SSL_VERIFYHOST, nHost )
+
+    IF HB_HHasKey( hOptions, HB_CURLOPT_CAINFO )
+        cCaInfo := hOptions[ HB_CURLOPT_CAINFO ]
+        IF HB_ISSTRING( cCaInfo ) .AND. ! Empty( cCaInfo )
+            curl_easy_setopt( hCurl, HB_CURLOPT_CAINFO, cCaInfo )
+        ENDIF
+    ENDIF
+
+    IF HB_HHasKey( hOptions, HB_CURLOPT_CAPATH )
+        cCaPath := hOptions[ HB_CURLOPT_CAPATH ]
+        IF HB_ISSTRING( cCaPath ) .AND. ! Empty( cCaPath )
+            curl_easy_setopt( hCurl, HB_CURLOPT_CAPATH, cCaPath )
+        ENDIF
+    ENDIF
+
+RETURN NIL
+
+//  --------------------------------------------------------- //
+// Apply numeric HB_CURLOPT_* pass-through, skipping keys that
+// the calling method already sets explicitly (URL, verb, body,
+// headers, timeout) and the TLS keys already handled by
+// _UCurlApplySsl.
+//  --------------------------------------------------------- //
+
+STATIC FUNCTION _UCurlApplyPassThrough( hCurl, hOptions )
+
+    LOCAL xKey, xVal
+
+    FOR EACH xKey IN hb_HKeys( hOptions )
+        IF ! HB_ISNUMERIC( xKey ) ; LOOP ; ENDIF
+        DO CASE
+        CASE xKey == HB_CURLOPT_URL
+        CASE xKey == HB_CURLOPT_POSTFIELDS
+        CASE xKey == HB_CURLOPT_HTTPHEADER
+        CASE xKey == HB_CURLOPT_POST
+        CASE xKey == HB_CURLOPT_HTTPGET
+        CASE xKey == HB_CURLOPT_CUSTOMREQUEST
+        CASE xKey == HB_CURLOPT_TIMEOUT
+        CASE xKey == HB_CURLOPT_SSL_VERIFYPEER
+        CASE xKey == HB_CURLOPT_SSL_VERIFYHOST
+        CASE xKey == HB_CURLOPT_CAINFO
+        CASE xKey == HB_CURLOPT_CAPATH
+            // Already applied by the calling method or _UCurlApplySsl
+        OTHERWISE
+            xVal := hOptions[ xKey ]
+            curl_easy_setopt( hCurl, xKey, xVal )
+        ENDCASE
+    NEXT
+
+RETURN NIL

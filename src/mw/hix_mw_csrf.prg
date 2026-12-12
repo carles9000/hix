@@ -66,6 +66,8 @@ STATIC s_cCsrfKey      := "_csrf_token"
 // to keep the old "no expiry" behavior.
 STATIC s_nLapsus       := 3600
 STATIC s_cCsrfRedirect := ""   // HIX_MwCsrfCheck: redirect here on fail ("" = JSON 403)
+// [Instinct #3] Startup-guard flag — .T. once HIX_MwCsrfSetup is called.
+STATIC s_lCsrfConfigured := .F.
 
 // ============================================================
 // HIX_MwCsrfSetup — override redirect URL and optionally header/field names, secret and TTL.
@@ -91,7 +93,14 @@ PROCEDURE HIX_MwCsrfSetup( cRedirect, cHeader, cField, cSecret, nLapsus, lStrict
    // [H5] Opt-in strict bind — fail closed when no session is active.
    IF ValType( lStrictBind ) == "L"                              ; HIX_CsrfSetStrictBind( lStrictBind ); ENDIF
 
+   s_lCsrfConfigured := .T.
+
 RETURN
+
+// [Instinct #3] HIX_MwCsrfConfigured — .T. once HIX_MwCsrfSetup has
+// been called in this process. Used by the startup guard.
+FUNCTION HIX_MwCsrfConfigured()
+RETURN s_lCsrfConfigured
 
 // ============================================================
 // HIX_MwCsrfConfig — snapshot of the current CSRF middleware

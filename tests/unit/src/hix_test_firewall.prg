@@ -13,6 +13,9 @@ FUNCTION HIX_TestFirewall_Run()
    _FwWhitelist(       hCtx )
    _FwDenySubRange(    hCtx )
    _FwCommaSeparator(  hCtx )
+   // Instinct 2.6.4 #2 — unknown mode + last-error exposure.
+   _FwRejectUnknownMode( hCtx )
+   _FwLastErrorSurfaces( hCtx )
 RETURN hCtx
 
 STATIC PROCEDURE _FwIPAddr2Num( hCtx )
@@ -90,5 +93,52 @@ STATIC PROCEDURE _FwCommaSeparator( hCtx )
    HixTU_Check( hCtx, HIX_FirewallCheck( "10.0.0.10" ),      "FW: coma-whitelist permite rango 10.0.0.10", ".T.", ".F." )
    HixTU_Check( hCtx, ! HIX_FirewallCheck( "10.0.0.5" ),     "FW: coma-whitelist excluye 10.0.0.5",     ".F.", ".T." )
    HixTU_Check( hCtx, ! HIX_FirewallCheck( "8.8.8.8" ),      "FW: coma-whitelist bloquea 8.8.8.8",      ".F.", ".T." )
+   HIX_FirewallClear()
+RETURN
+
+// [Instinct 2.6.4 #2] Unknown mode is a config bug — must be rejected
+// instead of silently coerced to blacklist (the old behaviour applied a
+// different policy than the operator declared).
+STATIC PROCEDURE _FwRejectUnknownMode( hCtx )
+   LOCAL lRc
+
+   HIX_FirewallClear()
+   lRc := HIX_FirewallSetup( "127.0.0.1", "random" )
+
+   HixTU_Check( hCtx, ! lRc, ;
+      "FW: unknown mode rejected", ".F.", iif( lRc, ".T.", ".F." ) )
+
+   HixTU_Check( hCtx, ! HIX_FirewallLastOk(), ;
+      "FW: HIX_FirewallLastOk() == .F. after unknown mode", ".F.", ;
+      iif( HIX_FirewallLastOk(), ".T.", ".F." ) )
+
+   HixTU_Check( hCtx, "unknown mode" $ HIX_FirewallLastError(), ;
+      "FW: last error mentions 'unknown mode'", "substring", ;
+      HIX_FirewallLastError() )
+
+   HIX_FirewallClear()
+RETURN
+
+// [Instinct 2.6.4 #2] Invalid filter surfaces via HIX_FirewallLastError
+// so the startup guard can diagnose without re-running the parser.
+STATIC PROCEDURE _FwLastErrorSurfaces( hCtx )
+   LOCAL lRc
+
+   HIX_FirewallClear()
+   lRc := HIX_FirewallSetup( "not-an-ip", "blacklist" )
+
+   HixTU_Check( hCtx, ! lRc, ;
+      "FW: invalid filter rejected", ".F.", iif( lRc, ".T.", ".F." ) )
+
+   HixTU_Check( hCtx, "invalid filter" $ HIX_FirewallLastError(), ;
+      "FW: last error mentions 'invalid filter'", "substring", ;
+      HIX_FirewallLastError() )
+
+   // Successful Setup resets the last error to empty.
+   HIX_FirewallSetup( "127.0.0.1", "whitelist" )
+   HixTU_Check( hCtx, Empty( HIX_FirewallLastError() ), ;
+      "FW: successful Setup clears last error", "empty", ;
+      HIX_FirewallLastError() )
+
    HIX_FirewallClear()
 RETURN

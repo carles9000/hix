@@ -17,6 +17,11 @@ FUNCTION HIX_TestAdmin_Run()
    LOCAL hCtx     := { "total" => 0, "passed" => 0, "failed" => 0, "results" => {} }
    LOCAL oCfgSave
 
+   // [Instinct #3] Admin login mints a CSRF cookie via HIX_TokenMake.
+   // With empty slots the engine refuses to sign; seed test keys here.
+   HIX_KeySet( "csrf",  "test-csrf-secret-admin"  )
+   HIX_KeySet( "token", "test-token-secret-admin" )
+
    HIX_LoadConfig()
    oCfgSave := hb_HClone( HIX_GetConfig() )
 

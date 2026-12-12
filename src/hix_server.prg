@@ -7,8 +7,8 @@
                Mozilla Public License, v. 2.0. (https://mozilla.org/MPL/2.0/).
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
-#DEFINE HIX_VERSION_SERVER                "2.6"
-#DEFINE HIX_SUBVERSION_SERVER             ""       // ".01"
+#DEFINE HIX_VERSION_SERVER                "2.7"
+#DEFINE HIX_SUBVERSION_SERVER             ""     // ".01"
 #DEFINE HIX_LOG_MODULE HIX_MOD_SERVER
 #DEFINE SW_SHOW                              5
 
@@ -245,6 +245,31 @@ METHOD Start( lModal ) CLASS THixServer
       //  Auto-init WDO connection pools declared under "databases" in
       //  config.json. Aborts startup if any declared pool fails to open.
       HIX_InitPoolsFromConfig()
+
+   ENDIF
+
+   // [Instinct #3] Verify that every middleware wired up by the operator
+   // has a usable key. Runs in both hixstyle and programmatic modes; by
+   // then, every *Setup — declarative or Harbour-side — has fired.
+   IF ! HIX_ServerCheckRequiredKeys()
+
+      _LC( "off", "Missing required keys" )
+      RETURN Self
+
+   ENDIF
+
+   // [Instinct 2.6.4 #3] Fail-closed: TLS requested but context init
+   // failed (missing/invalid cert or key). Without this the bind went
+   // through on the plain socket and the server looked "HTTPS ready"
+   // from config but was unreachable from any https client — silent.
+   IF UConfig( "server", "ssl", .F. ) .AND. ;
+      ::oSrvSocket != NIL .AND. ! ::oSrvSocket:lReady
+
+      le( "TLS enabled but certificate/private key not loaded — refusing to bind" )
+      HIX_BootLogAdd( "server", "init", .F., ;
+         "ssl=T but SSL context init FAILED — refusing to bind" )
+      _LC( "off", "TLS init failed" )
+      RETURN Self
 
    ENDIF
 
@@ -494,6 +519,17 @@ METHOD _Init() CLASS THixServer
                "firewall mode=" + UConfig( "firewall", "mode", "blacklist" ) + ;
                " filter=" + _FwFilterDisplay( UConfig( "firewall", "filter", "" ) ) + ;
                " PARSE FAILED — firewall NOT active" )
+
+            // [Instinct 2.6.4 #2] Fail-closed opt-in: when the operator
+            // sets HIX_FIREWALL_REQUIRED=abort (env) or firewall.required
+            // = true in config, a failed setup aborts Start() before bind.
+            // Default stays fail-open with WARN (compat 2.6.3).
+            IF _HixServerFirewallRequired()
+               le( "firewall required but setup failed: " + ;
+                   HIX_FirewallLastError() + " — refusing to bind" )
+               _LC( "off", "Firewall setup failed" )
+               RETURN Self
+            ENDIF
 
          ELSE
             HIX_BootLogAdd( "server", "init", .T., ;
@@ -1539,6 +1575,100 @@ RETURN NIL
 FUNCTION HIX_LifecycleEmitForTest( cState, cLabel )
    _LC( cState, cLabel )
 RETURN NIL
+
+// ============================================================
+// [Instinct #3] HIX_ServerCheckRequiredKeys — validates every key slot
+// required by the middleware the operator has wired up. Returns .T.
+// when all required slots are usable (or fail-open), .F. when at least
+// one slot is unusable AND fail-closed mode is active.
+//
+// Fail-open (default): log the issue and continue — dev loops stay
+//   friction-free when a key is temporarily absent.
+// Fail-closed: set HIX_KEYS_REQUIRED=abort (env) or keys._on_missing
+//   = "abort" (config.json) — Start() refuses to bind.
+// ============================================================
+FUNCTION HIX_ServerCheckRequiredKeys()
+
+   LOCAL aRequired := {}
+   LOCAL lAbort    := _HixServerRequiredKeysAbort()
+   LOCAL lOk       := .T.
+   LOCAL cSlot
+
+   IF HIX_MwJwtConfigured()     ; AAdd( aRequired, "jwt"     ) ; ENDIF
+   IF HIX_MwCsrfConfigured()    ; AAdd( aRequired, "csrf"    ) ; ENDIF
+   IF HIX_MwSessionConfigured() ; AAdd( aRequired, "session" ) ; ENDIF
+
+   FOR EACH cSlot IN aRequired
+      IF ! HIX_KeyUsable( HIX_KeyGet( cSlot, "" ) )
+         le( "HIX_ServerCheckRequiredKeys: required key '" + cSlot + ;
+             "' absent, empty or invalid" )
+         lOk := .F.
+      ENDIF
+   NEXT
+
+   IF ! lOk .AND. lAbort
+      le( "HIX_ServerCheckRequiredKeys: HIX_KEYS_REQUIRED=abort — Start() refused" )
+      RETURN .F.
+   ENDIF
+
+RETURN .T.
+
+STATIC FUNCTION _HixServerRequiredKeysAbort()
+
+   LOCAL cEnv := hb_GetEnv( "HIX_KEYS_REQUIRED" )
+   LOCAL cCfg
+   LOCAL hKeys
+
+   IF HB_ISSTRING( cEnv ) .AND. Lower( AllTrim( cEnv ) ) == "abort"
+      RETURN .T.
+   ENDIF
+
+   // [Instinct 2.6.4 #4] `keys._on_missing` vive en www/config.json
+   // (misma sección que las claves), no en hix.json. La doc de 2.6.3
+   // ya lo citaba así; aquí alineamos el código con la doc. Mantenemos
+   // lectura de hix.json como fallback para no romper configs antiguas.
+   hKeys := HIX_ConfigApp( "keys", NIL )
+
+   IF HB_ISHASH( hKeys ) .AND. hb_HHasKey( hKeys, "_on_missing" )
+      cCfg := hKeys[ "_on_missing" ]
+
+      IF HB_ISSTRING( cCfg ) .AND. Lower( AllTrim( cCfg ) ) == "abort"
+         RETURN .T.
+      ENDIF
+
+   ENDIF
+
+   cCfg := UConfig( "keys", "_on_missing", "" )
+
+   IF HB_ISSTRING( cCfg ) .AND. Lower( AllTrim( cCfg ) ) == "abort"
+      RETURN .T.
+   ENDIF
+
+RETURN .F.
+
+// [Instinct 2.6.4 #2] Firewall fail-closed opt-in. Checked by Start()
+// when HIX_FirewallSetup returned .F.; default fail-open (log WARN
+// and continue) is preserved when neither switch is active.
+STATIC FUNCTION _HixServerFirewallRequired()
+
+   LOCAL cEnv := hb_GetEnv( "HIX_FIREWALL_REQUIRED" )
+   LOCAL xCfg
+
+   IF HB_ISSTRING( cEnv ) .AND. Lower( AllTrim( cEnv ) ) == "abort"
+      RETURN .T.
+   ENDIF
+
+   xCfg := UConfig( "firewall", "required", NIL )
+
+   IF HB_ISLOGICAL( xCfg )
+      RETURN xCfg
+   ENDIF
+
+   IF HB_ISSTRING( xCfg ) .AND. Lower( AllTrim( xCfg ) ) == "abort"
+      RETURN .T.
+   ENDIF
+
+RETURN .F.
 
 // --------------------------------------------------------- //
 

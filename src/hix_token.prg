@@ -10,6 +10,11 @@
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
 
+#DEFINE HIX_LOG_MODULE HIX_MOD_APP
+
+#INCLUDE "hix_logger.ch"
+#INCLUDE "hix_const.ch"
+
 STATIC s_nTokCounter := 0
 STATIC s_mtxTokCtr   := NIL
 
@@ -44,10 +49,29 @@ RETURN HIX_KeyGet( "token", "" )
 // ============================================================
 FUNCTION HIX_TokenGenRandom( nLen )
 
-   LOCAL nCount, cMsg, cHmac, cChars
-   LOCAL cResult, nX, nByte, nHi, nLo, nPos
+   LOCAL nCount, cMsg, cHmac, cChars, cSecret
+   LOCAL cResult, nX, nByte, nHi, nLo, nPos, cRaw
 
    hb_default( @nLen, 16 )
+
+   cSecret := HIX_TokenGetSecret()
+
+   cChars := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+   // [Instinct #3] Token secret missing → emit opaque random identifier
+   // from pure OS CSPRNG. No HMAC mixing (no secret to mix with) but the
+   // bytes are still unpredictable; the contract (length + alphabet) is
+   // preserved. Real signing paths (HIX_TokenMake/Valid) still reject
+   // empty secrets — this helper only generates a random blob.
+   IF ! HIX_KeyUsable( cSecret )
+      cRaw    := HIX_RandBytes( nLen )
+      cResult := ""
+      FOR nX := 1 TO nLen
+         nByte   := Asc( SubStr( cRaw, nX, 1 ) )
+         cResult += SubStr( cChars, 1 + ( nByte % 62 ), 1 )
+      NEXT
+      RETURN cResult
+   ENDIF
 
    IF s_mtxTokCtr == NIL ; s_mtxTokCtr := hb_mutexCreate() ; ENDIF
 
@@ -62,15 +86,14 @@ FUNCTION HIX_TokenGenRandom( nLen )
            hb_NToS( nCount                            ) + ":" + ;
            HIX_EntropyChunk()
 
-   cChars  := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
    cResult := ""
-   cHmac   := hb_HMAC_SHA256( cMsg, HIX_TokenGetSecret() )
+   cHmac   := hb_HMAC_SHA256( cMsg, cSecret )
 
    FOR nX := 1 TO nLen
 
       // Refresh HMAC every 32 output chars (HMAC-SHA256 = 32 bytes = 64 hex chars)
       IF nX > 1 .AND. ( nX - 1 ) % 32 == 0
-         cHmac := hb_HMAC_SHA256( cMsg + ":" + hb_NToS( nX ), HIX_TokenGetSecret() )
+         cHmac := hb_HMAC_SHA256( cMsg + ":" + hb_NToS( nX ), cSecret )
       ENDIF
 
       nPos  := ( ( nX - 1 ) % 32 ) * 2 + 1
@@ -93,8 +116,16 @@ FUNCTION HIX_TokenMake( cData, cSecret )
 
    LOCAL cPayload
 
-   hb_default( @cData,   HIX_TokenGenRandom( 16 ) )
-   hb_default( @cSecret, HIX_TokenGetSecret()      )
+   // [Instinct #3] Default only when omitted; reject empty/invalid.
+   IF cSecret == NIL ; cSecret := HIX_TokenGetSecret() ; ENDIF
+
+   IF ! HIX_KeyUsable( cSecret )
+      le( "HIX_TokenMake: token secret absent, empty or invalid" )
+      RETURN ""
+   ENDIF
+
+   hb_default( @cData, HIX_TokenGenRandom( 16 ) )
+
    cPayload := cData + "|" + hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) )
 
 RETURN hb_base64Encode( cPayload ) + "." + hb_HMAC_SHA256( cPayload, cSecret )
@@ -111,7 +142,14 @@ FUNCTION HIX_TokenValid( cToken, nLapsus, cSecret )
 
    hb_default( @cToken,  ""              )
    hb_default( @nLapsus, 0               )
-   hb_default( @cSecret, HIX_TokenGetSecret() )
+
+   // [Instinct #3] Default only when omitted; reject empty/invalid.
+   IF cSecret == NIL ; cSecret := HIX_TokenGetSecret() ; ENDIF
+
+   IF ! HIX_KeyUsable( cSecret )
+      le( "HIX_TokenValid: token secret absent, empty or invalid" )
+      RETURN .F.
+   ENDIF
 
    aParts := hb_ATokens( cToken, "." )
 

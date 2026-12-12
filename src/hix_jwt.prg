@@ -31,6 +31,9 @@ STATIC s_nJwtLeeway := 0
 // disable the cap (not recommended; used by legacy tests that forge
 // long-lived tokens).
 STATIC s_nJwtMaxExp := 86400
+// [Instinct #3] Flag used by the startup guard to know if this engine
+// is wired up (Setup called at least once).
+STATIC s_lJwtConfigured := .F.
 
 // ============================================================
 // HIX_MwJwtSetup — set signing key and default expiry seconds.
@@ -50,7 +53,14 @@ PROCEDURE HIX_MwJwtSetup( cKey, nExpSecs, cAud, nLeeway, nMaxExp )
 
    IF ValType( nMaxExp  ) == "N" .AND. nMaxExp  >= 0       ; s_nJwtMaxExp := nMaxExp    ; ENDIF
 
+   s_lJwtConfigured := .T.
+
 RETURN
+
+// [Instinct #3] HIX_MwJwtConfigured — .T. if HIX_MwJwtSetup was called
+// at least once in this process. Used by the startup guard.
+FUNCTION HIX_MwJwtConfigured()
+RETURN s_lJwtConfigured
 
 // ============================================================
 // HIX_JwtDefaultKey / HIX_JwtDefaultExp — used by the MW layer.
@@ -100,7 +110,17 @@ FUNCTION HIX_JwtEncode( hData, cKey, nExpSecs )
 
    LOCAL cHeader, cPayload, cSign, nNow, hPayload
 
-   hb_default( @cKey,     HIX_JwtDefaultKey() )
+   // [Instinct #3] Resolve default only when the argument was omitted
+   // (NIL). Any explicit value — including "" — reaches HIX_KeyUsable()
+   // for validation. hb_default replaced NIL only, so "" would have
+   // slipped through to HMAC.
+   IF cKey == NIL ; cKey := HIX_JwtDefaultKey() ; ENDIF
+
+   IF ! HIX_KeyUsable( cKey )
+      le( "HIX_JwtEncode: JWT signing key absent, empty or invalid" )
+      RETURN NIL
+   ENDIF
+
    hb_default( @nExpSecs, s_nJwtExpSec        )
 
    nNow    := Int( hb_TToSec( hb_DateTime() ) )
@@ -125,7 +145,13 @@ FUNCTION HIX_JwtEncodeCustom( hClaims, cKey )
 
    LOCAL cHeader, cPayload, cSign
 
-   hb_default( @cKey, HIX_JwtDefaultKey() )
+   // [Instinct #3] Default only when omitted; validate explicitly.
+   IF cKey == NIL ; cKey := HIX_JwtDefaultKey() ; ENDIF
+
+   IF ! HIX_KeyUsable( cKey )
+      le( "HIX_JwtEncodeCustom: JWT signing key absent, empty or invalid" )
+      RETURN NIL
+   ENDIF
 
    cHeader  := _HixB64Url( hb_jsonEncode( { "typ" => "JWT", "alg" => "HS256" } ) )
    cPayload := _HixB64Url( hb_jsonEncode( iif( ValType( hClaims ) == "H", hClaims, { => } ) ) )
@@ -142,7 +168,13 @@ FUNCTION HIX_JwtValidate( cToken, cKey )
    LOCAL aPartes, cHeader, cPayload, cSign, cNewSign
    LOCAL hPayload, nExp, nIat, nNow
 
-   hb_default( @cKey, HIX_JwtDefaultKey() )
+   // [Instinct #3] Default only when omitted; reject empty/invalid.
+   IF cKey == NIL ; cKey := HIX_JwtDefaultKey() ; ENDIF
+
+   IF ! HIX_KeyUsable( cKey )
+      le( "HIX_JwtValidate: JWT signing key absent, empty or invalid" )
+      RETURN NIL
+   ENDIF
 
    IF ValType( cToken ) <> "C" .OR. Empty( cToken )
 
@@ -287,6 +319,13 @@ RETURN hb_base64Decode( c )
 STATIC FUNCTION _HixJwtSign( cHeader, cPayload, cKey )
 
    LOCAL cHex, cRaw, nX, nN
+
+   // [Instinct #3] Defensive — callers already validate but a future
+   // caller must never reach HMAC with an unusable key.
+   IF ! HIX_KeyUsable( cKey )
+      le( "_HixJwtSign: empty/invalid key — signature aborted" )
+      RETURN ""
+   ENDIF
 
    cHex := Upper( hb_HMAC_SHA256( cHeader + "." + cPayload, cKey ) )
    cRaw := ""

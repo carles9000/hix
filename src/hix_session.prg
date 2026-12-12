@@ -811,6 +811,12 @@ RETURN hb_HMAC_SHA256( cMsg, cKey )
 FUNCTION HIX_SessionNewId()
 RETURN _HixSessionNewId()
 
+// [Instinct #3] HIX_MwSessionConfigured — .T. si HIX_MwSessionSetup
+// se ha invocado. El guard de arranque lo usa para saber si debe
+// exigir keys.session no vacía.
+FUNCTION HIX_MwSessionConfigured()
+RETURN s_lConfigApplied
+
 // [B1.S4] HIX_MwSessionConfig — configuración actual del módulo (para tests y diagnóstico).
 // prefix/crypt/seed_set/gc_days expuestos en v2.4.3 para verificar que el loader
 // propaga las cuatro claves de hix.json > session a HIX_MwSessionSetup.

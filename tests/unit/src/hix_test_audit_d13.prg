@@ -90,12 +90,12 @@ RETURN
 // --------------------------------------------------------------------
 // D13.read.bounded.on.idle — par TCP loopback. Cliente NO envia
 // bytes. Read() con per-recv timeout corto debe cortar en bounded
-// time (per-recv timeout + epsilon) con lConnClosed=.T. Esto no
-// prueba el deadline total (30s) directamente — probarlo exigiria un
-// drip-test de 30s real que no es razonable en unit — pero confirma
-// que el bucle sale limpiamente ante peer inactivo y los asserts
-// elsewhere (A1.22 constant check) cubren la via slowloris. El
-// guard HIX_BODY_DEADLINE_MS se verifica por code review.
+// time (per-recv timeout + epsilon) SIN marcar lConnClosed — un
+// peer idle sigue vivo. Esta semantica es la del fix v2.6.1 (fix WS
+// recv-timeout): un timeout con 0 bytes no equivale a conexion
+// cerrada. La proteccion anti-slowloris se verifica aqui por el
+// bounded time; el deadline absoluto HIX_BODY_DEADLINE_MS (30s) se
+// comprueba en _D13_ConstantSane.
 // --------------------------------------------------------------------
 STATIC PROCEDURE _D13_BoundedOnIdle( hCtx )
 
@@ -120,7 +120,8 @@ STATIC PROCEDURE _D13_BoundedOnIdle( hCtx )
 
       nStartMs := hb_MilliSeconds()
       // 200ms per-recv timeout, cliente no envia nada, no cierra.
-      // Expectativa: nRead<0 -> EXIT -> lConnClosed=.T.
+      // Expectativa (post v2.6.1): nRead<0 por TIMEOUT -> EXIT sin
+      // marcar lConnClosed. El loop sale en ~200ms.
       cGot := oIO:Read( 10, 200 )
       nElapsed := hb_MilliSeconds() - nStartMs
 
@@ -129,9 +130,9 @@ STATIC PROCEDURE _D13_BoundedOnIdle( hCtx )
          "< 2000ms", ;
          hb_NToS( nElapsed ) + "ms" )
 
-      HixTU_Check( hCtx, oIO:lConnClosed, ;
-         "D13: Read marca lConnClosed=.T. al salir por per-recv timeout", ;
-         ".T.", ;
+      HixTU_Check( hCtx, ! oIO:lConnClosed, ;
+         "D13: Read NO marca lConnClosed por per-recv timeout (peer idle sigue vivo)", ;
+         ".F.", ;
          iif( oIO:lConnClosed, ".T.", ".F." ) )
 
       HixTU_Check( hCtx, cGot == NIL, ;

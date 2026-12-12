@@ -30,6 +30,7 @@ FUNCTION HIX_TestUCurl_Run()
    _TUCurlVersionSymbol( hCtx )
    _TUCurlDownload( hCtx )
    _TUCurlUpload( hCtx )
+   _TUCurlTls( hCtx )
 
 RETURN hCtx
 
@@ -435,6 +436,85 @@ STATIC PROCEDURE _TUCurlUpload( hCtx )
 
    o:End()
 
+   IF hb_FileExists( cLocal ) ; hb_FileDelete( cLocal ) ; ENDIF
+
+RETURN
+
+// ============================================================
+// T34..T37 — TLS defaults + hOptions pass-through in every verb
+// Validates the Instinct #1 fix:
+//   - Secure SSL defaults (VERIFYPEER=.T., VERIFYHOST=2) no
+//     longer break plain HTTP callers (regression check).
+//   - hOptions is honoured in PostJson / Download / Upload, not
+//     just Run() as before. Probed via HB_CURLOPT_USERAGENT.
+// ============================================================
+STATIC PROCEDURE _TUCurlTls( hCtx )
+
+   LOCAL o, hResp, nCode, cLocal, cUA
+   LOCAL cAgentExpected := "UCurlTest/1.0"
+
+   // T34 — Default TLS does NOT break plain HTTP
+   o := UCurl():New( _PeerUrl( "/ping" ), NIL, "GET" )
+   o:Run()
+
+   HixTU_Check( hCtx, o:GetHttpCode() == 200, ;
+      "UCurl T34: secure SSL defaults keep plain HTTP working", "200", ;
+      hb_NToS( o:GetHttpCode() ) )
+
+   o:End()
+
+   // T35 — PostJson honours hOptions pass-through
+   o := UCurl():New( , , , { HB_CURLOPT_USERAGENT => cAgentExpected } )
+   o:PostJson( _PeerUrl( "/echo" ), { "k" => "v" } )
+   hResp := hb_jsonDecode( o:GetResponse() )
+   cUA := ""
+   IF HB_ISHASH( hResp ) .AND. HB_ISHASH( hResp[ "headers" ] )
+      cUA := hb_HGetDef( hResp[ "headers" ], "user-agent", "" )
+   ENDIF
+
+   HixTU_Check( hCtx, cUA == cAgentExpected, ;
+      "UCurl T35: PostJson honours hOptions[USERAGENT]", ;
+      cAgentExpected, cUA )
+
+   o:End()
+
+   // T36 — Download honours hOptions pass-through
+   cLocal := hb_DirBase() + "ucurl_t36.json"
+   IF hb_FileExists( cLocal ) ; hb_FileDelete( cLocal ) ; ENDIF
+
+   o := UCurl():New( , , , { HB_CURLOPT_USERAGENT => cAgentExpected } )
+   nCode := o:Download( _PeerUrl( "/echo" ), cLocal )
+   hResp := hb_jsonDecode( hb_MemoRead( cLocal ) )
+   cUA := ""
+   IF HB_ISHASH( hResp ) .AND. HB_ISHASH( hResp[ "headers" ] )
+      cUA := hb_HGetDef( hResp[ "headers" ], "user-agent", "" )
+   ENDIF
+
+   HixTU_Check( hCtx, nCode == 200 .AND. cUA == cAgentExpected, ;
+      "UCurl T36: Download honours hOptions[USERAGENT]", ;
+      "200/" + cAgentExpected, hb_NToS( nCode ) + "/" + cUA )
+
+   o:End()
+   IF hb_FileExists( cLocal ) ; hb_FileDelete( cLocal ) ; ENDIF
+
+   // T37 — Upload honours hOptions pass-through
+   // POST body to /echo so the response surfaces the request headers
+   cLocal := hb_DirBase() + "ucurl_t37.bin"
+   hb_MemoWrit( cLocal, "payload-t37" )
+
+   o := UCurl():New( , , , { HB_CURLOPT_USERAGENT => cAgentExpected } )
+   nCode := o:Upload( _PeerUrl( "/echo" ), cLocal, "POST" )
+   hResp := hb_jsonDecode( o:GetResponse() )
+   cUA := ""
+   IF HB_ISHASH( hResp ) .AND. HB_ISHASH( hResp[ "headers" ] )
+      cUA := hb_HGetDef( hResp[ "headers" ], "user-agent", "" )
+   ENDIF
+
+   HixTU_Check( hCtx, nCode == 200 .AND. cUA == cAgentExpected, ;
+      "UCurl T37: Upload honours hOptions[USERAGENT]", ;
+      "200/" + cAgentExpected, hb_NToS( nCode ) + "/" + cUA )
+
+   o:End()
    IF hb_FileExists( cLocal ) ; hb_FileDelete( cLocal ) ; ENDIF
 
 RETURN

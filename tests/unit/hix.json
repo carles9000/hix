@@ -1,0 +1,157 @@
+/* ----------------------------------------------
+ | hix.json -- HIX Web Server Configuration
+ | Auto-generated. Edit values, keep structure.
+ * ---------------------------------------------- */
+{
+  "server":
+  {
+    "host": "localhost",
+    "port": 80,
+    "maxconn": 1024,
+    "timeout": 30,
+    "name": "HIX",
+    "mode": "standalone",
+    "trusted_proxies": "127.0.0.1 ::1",
+    "allowed_hosts": "",
+    "strict_host": false,
+    "ssl": false,
+    "cert_private": "",
+    "cert_public": "",
+    "ssl_min_version": "TLS1.2",
+    "ssl_cipher_list": "",
+    "gzip": true,
+    "gzip_min_size": 2048,
+    "autostart": true,
+    "exec_timeout_ms": 30000,
+    "stream_exec_timeout_ms": 0
+  },
+  "paths":
+  {
+    "root": "www",
+    "log": ".logs",
+    "tmp": "tmp",
+    "errors": ".logs",
+    "session": ".sessions",
+    "certs": "certs"
+  },
+  "app":
+  {
+    "errorsys": "",
+    "default_page": "index.html",
+    "dispatch_mode": "full",
+    "auto_close_dbf": true,
+    "auto_close_dbf_log": false,
+    "env": "dev",
+    "debug": false
+  },
+  "admin":
+  {
+    "enabled": true,
+    "user": "",
+    "password": "",
+    "secret": "3397b47c110d8542442b830d06ab6445",
+    "password_min_length": 12,
+    "disable_legacy_login": false
+  },
+  "detector":
+  {
+    "workers": 4,
+    "queue_size": 256,
+    "peek_timeout_ms": 150,
+    "peek_bytes": 2048
+  },
+  "pool_http":
+  {
+    "workers": 64,
+    "queue_size": 256,
+    "read_timeout_ms": 2000,
+    "keep_alive": true,
+    "keep_alive_max": 100
+  },
+  "pool_ws":
+  {
+    "workers": 100,
+    "queue_size": 256,
+    "ping_interval_s": 30,
+    "ping_timeout_s": 10,
+    "max_connections": 1024,
+    "max_per_ip": 64,
+    "max_lifetime_s": 3600,
+    "send_timeout_ms": 1000
+  },
+  "pool_rest":
+  {
+    "workers_sse": 20,
+    "workers_longpoll": 10,
+    "queue_size": 128,
+    "stream_timeout_s": 3600
+  },
+  "pool_hix":
+  {
+    "workers": 4,
+    "queue_size": 64,
+    "read_timeout_ms": 2000
+  },
+  "session":
+  {
+    "storage": "memory",
+    "prefix": "sess_",
+    "crypt": true,
+    "seed": "",
+    "lifetime": 60,
+    "gc_days": 3,
+    "gc_interval_s": 300
+  },
+  "security":
+  {
+    "host_prefix": false
+  },
+  "monitor":
+  {
+    "enabled": true,
+    "interval_s": 5,
+    "alert_pct": 75
+  },
+  "log":
+  {
+    "file": "hix.log",
+    "level": "info",
+    "console": true,
+    "max_size_mb": 10,
+    "max_files": 0
+  },
+  "access_log":
+  {
+    "enabled": true,
+    "file": "access.log"
+  },
+  "firewall":
+  {
+    "mode": "blacklist",
+    "filter": ""
+  },
+  "hixstyle":
+  {
+    "enabled": false,
+    "cache_disk": true,
+    "trace": false,
+    "cache_ram": false
+  },
+  "trace":
+  {
+    "app": true,
+    "server": true,
+    "worker_http": false,
+    "worker_ws": false,
+    "worker_otros": false,
+    "pool": false,
+    "pool_detector": false,
+    "metrics": false,
+    "config": false,
+    "socket": false,
+    "monitor": false,
+    "response": false,
+    "logger": false,
+    "error": false
+  }
+}

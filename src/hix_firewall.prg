@@ -37,15 +37,21 @@ FUNCTION HIX_FirewallSetup( cFilter, cMode )
    hb_default( @cMode, "blacklist" )
    cMode := Lower( cMode )
 
-   IF cMode != "blacklist" .AND. cMode != "whitelist"
-
-      cMode := "blacklist"
-
-   ENDIF
-
    slActive  := .F.
    slLastOk  := .T.
    scLastErr := ""
+
+   // [Instinct 2.6.4 #2] Unknown mode is a configuration bug — reject
+   // instead of silently coercing to "blacklist". The operator declared
+   // something and we would otherwise apply a different policy.
+   IF cMode != "blacklist" .AND. cMode != "whitelist"
+
+      slLastOk  := .F.
+      scLastErr := "unknown mode '" + cMode + "'"
+      lw( "firewall setup: " + scLastErr + " — firewall NOT active" )
+      RETURN .F.
+
+   ENDIF
 
    IF Empty( cFilter )
 
@@ -63,10 +69,22 @@ FUNCTION HIX_FirewallSetup( cFilter, cMode )
    ENDIF
 
    slLastOk  := .F.
-   scLastErr := cFilter
-   lw( "firewall setup: invalid filter '" + cFilter + "' — firewall NOT active" )
+   scLastErr := "invalid filter '" + cFilter + "'"
+   lw( "firewall setup: " + scLastErr + " — firewall NOT active" )
 
 RETURN .F.
+
+// [Instinct 2.6.4 #2] Exposes the last error from HIX_FirewallSetup so
+// callers (startup guard, diagnostics) can distinguish "no filter declared"
+// from "filter declared but failed to parse" without re-running the setup.
+// Empty string = last Setup succeeded.
+FUNCTION HIX_FirewallLastError()
+RETURN iif( HB_ISSTRING( scLastErr ), scLastErr, "" )
+
+// [Instinct 2.6.4 #2] .T. iff the last HIX_FirewallSetup call was accepted
+// (empty filter is still a success). Used by the opt-in startup guard.
+FUNCTION HIX_FirewallLastOk()
+RETURN slLastOk
 
 // Desactiva el firewall (permite toda IP).
 FUNCTION HIX_FirewallClear()

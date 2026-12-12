@@ -193,6 +193,9 @@ src/hix_test_audit_h13.prg
 src/hix_test_audit_h15.prg
 src/hix_test_audit_h16.prg
 
+# v2.7.0 — Instinct 2.6.3 #4: config HTTP sincera
+src/hix_test_audit_i.prg
+
 # Libs
 -L${hix}/lib/${hb_compiler}
 -lhix_server

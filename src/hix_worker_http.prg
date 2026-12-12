@@ -20,6 +20,15 @@ FUNCTION HIX_WorkerHTTP( aJob )
    LOCAL lKeepAlive   := .T.
    LOCAL lStreamMode  := .F.   // este worker migró a stream via RespondStart
 
+   // [2.7.0] Cacheamos la config pool_http una vez al arrancar el worker.
+   // Antes era literal en el hot path: nReqs>=100 (keep_alive_max) y el
+   // default HIX_DEFAULT_READ_MS=2000 en oIO:ReadHeaders. El operador tocaba
+   // hix.json y no pasaba nada. El lookup UConfig sólo paga la primera vez
+   // por vida del worker, no por request.
+   LOCAL nReadTimeout      := UConfig( "pool_http", "read_timeout_ms", HIX_DEFAULT_READ_MS )
+   LOCAL nKeepAliveMax     := UConfig( "pool_http", "keep_alive_max",  100 )
+   LOCAL lKeepAliveEnabled := UConfig( "pool_http", "keep_alive",      .T. )
+
    // Path SSL: el accept loop pasó el socket raw; hacemos el handshake aquí
    // para no bloquear el accept loop durante el apretón de manos TLS.
 
@@ -108,13 +117,13 @@ FUNCTION HIX_WorkerHTTP( aJob )
 
       nReqs++
 
-      IF nReqs >= 100
+      IF ! _HixKeepAliveContinue( nReqs, nKeepAliveMax, lKeepAliveEnabled )
 
          lKeepAlive := .F.
 
       ENDIF
 
-      IF ! _HixHTTPProcessOne( oIO, cIP, @lKeepAlive, @lStreamMode )
+      IF ! _HixHTTPProcessOne( oIO, cIP, @lKeepAlive, @lStreamMode, nReadTimeout )
 
          EXIT
 
@@ -135,14 +144,38 @@ FUNCTION HIX_WorkerHTTP( aJob )
 RETURN NIL
 
 // ============================================================
-STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode )
+// [2.7.0] _HixKeepAliveContinue — decide si el worker sigue en keep-alive
+// tras la enésima request. Extraído como función testable (no STATIC).
+// Semántica:
+//   - lEnabled=.F. → cerrar siempre tras 1 request (server-side kill switch).
+//   - nReqs >= nMax → cerrar tras la enésima (pool_http.keep_alive_max).
+//   - en otro caso, continuar.
+// ============================================================
+FUNCTION _HixKeepAliveContinue( nReqs, nMax, lEnabled )
+
+   IF ! lEnabled
+
+      RETURN .F.
+
+   ENDIF
+
+   IF nReqs >= nMax
+
+      RETURN .F.
+
+   ENDIF
+
+RETURN .T.
+
+// ============================================================
+STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode, nReadTimeout )
 
    LOCAL oReq, oError, bHandler
    LOCAL tBefore, nMs
 
    oReq := THixRequest():New( oIO, cIP, HIX_IsProxied() )
 
-   IF ! oReq:Read()
+   IF ! oReq:Read( nReadTimeout )
 
       IF oReq:nReadError == HIX_REQ_ERR_BADREQ
 

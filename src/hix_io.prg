@@ -22,6 +22,9 @@ CLASS THixSocket
    DATA cCertFile  INIT ""
    DATA cKeyFile   INIT ""
    DATA hSSLCtx    INIT NIL
+   // [Instinct 2.6.4 #3] .F. only when SSL requested but CTX init failed.
+   // Start() reads this to refuse bind when TLS is configured but unusable.
+   DATA lReady     INIT .T.
 
    METHOD New()
    METHOD CreateIO( hSocket )
@@ -40,6 +43,7 @@ METHOD New() CLASS THixSocket
    IF ::lUseSSL
 
       ::hSSLCtx := _HixSSLCtxInit( ::cCertFile, ::cKeyFile )
+      ::lReady  := ( ::hSSLCtx != NIL )
 
    ENDIF
 
@@ -675,6 +679,15 @@ STATIC FUNCTION _HixSSLCtxInit( cCertFile, cKeyFile )
    ENDIF
 
 RETURN hCtx
+
+// ------------------------------------------------------------
+// [Instinct 2.6.4 #3] HIX_SSLCtxInitForTest — helper público para
+// que un test pueda ejercitar _HixSSLCtxInit con rutas inválidas
+// sin necesidad de instanciar THixSocket completo.
+// Retorna .T. si el context se habría inicializado, .F. si no.
+// ------------------------------------------------------------
+FUNCTION HIX_SSLCtxInitForTest( cCertFile, cKeyFile )
+RETURN _HixSSLCtxInit( cCertFile, cKeyFile ) != NIL
 
 // ------------------------------------------------------------
 // _HixSSLAccept — handshake TLS con timeout absoluto ~30s

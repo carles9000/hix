@@ -129,6 +129,8 @@ STATIC PROCEDURE _SslCtxFiles( hCtx, lHasCerts )
    oSock := THixSocket():New()
    HixTU_Check( hCtx, oSock:hSSLCtx == NIL, "SSL: THixSocket sin SSL -> hSSLCtx=NIL", "NIL", iif( oSock:hSSLCtx == NIL, "NIL", "noNIL" ) )
    HixTU_Check( hCtx, ! oSock:lUseSSL,      "SSL: THixSocket sin SSL -> lUseSSL=.F.", ".F.", iif( oSock:lUseSSL, ".T.", ".F." ) )
+   // [Instinct 2.6.4 #3] con SSL=.F. lReady queda .T. (socket plano operable).
+   HixTU_Check( hCtx, oSock:lReady,         "SSL: sin SSL lReady=.T. (socket plano)", ".T.", iif( oSock:lReady, ".T.", ".F." ) )
 
    // SSL=.T. + ficheros inexistentes -> hSSLCtx=NIL (sin crash)
    hCfg[ "server" ][ "ssl" ]          := .T.
@@ -137,6 +139,12 @@ STATIC PROCEDURE _SslCtxFiles( hCtx, lHasCerts )
    oSock := THixSocket():New()
    HixTU_Check( hCtx, oSock:hSSLCtx == NIL, "SSL: cert inexistente -> hSSLCtx=NIL (sin crash)", "NIL", iif( oSock:hSSLCtx == NIL, "NIL", "noNIL" ) )
    HixTU_Check( hCtx, oSock:lUseSSL,        "SSL: lUseSSL=.T. aunque ctx fallo",                ".T.", iif( oSock:lUseSSL, ".T.", ".F." ) )
+   // [Instinct 2.6.4 #3] ctx fallido -> lReady=.F. (Start() debe refusar bind).
+   HixTU_Check( hCtx, ! oSock:lReady,       "SSL: ctx fallido -> lReady=.F.",                   ".F.", iif( oSock:lReady, ".T.", ".F." ) )
+
+   // [Instinct 2.6.4 #3] HIX_SSLCtxInitForTest: smoke test del helper publico.
+   HixTU_Check( hCtx, ! HIX_SSLCtxInitForTest( "no_existe.crt", "no_existe.key" ), ;
+      "SSL: HIX_SSLCtxInitForTest con rutas invalidas -> .F.", ".F.", "?" )
 
    IF lHasCerts
       // SSL=.T. + ficheros reales -> hSSLCtx != NIL
@@ -147,6 +155,8 @@ STATIC PROCEDURE _SslCtxFiles( hCtx, lHasCerts )
       oSock := THixSocket():New()
       HixTU_Check( hCtx, oSock:hSSLCtx != NIL, "SSL: certs validos -> hSSLCtx!=NIL", "noNIL", iif( oSock:hSSLCtx == NIL, "NIL", "noNIL" ) )
       HixTU_Check( hCtx, oSock:lUseSSL,        "SSL: certs validos -> lUseSSL=.T.",  ".T.",   iif( oSock:lUseSSL, ".T.", ".F." ) )
+      // [Instinct 2.6.4 #3] certs validos -> lReady=.T.
+      HixTU_Check( hCtx, oSock:lReady,         "SSL: certs validos -> lReady=.T.",    ".T.",   iif( oSock:lReady, ".T.", ".F." ) )
    ELSE
       HixTU_Check( hCtx, .T., "SSL: ctx con certs reales — saltado (sin certificados)", "skip", "skip" )
       HixTU_Check( hCtx, .T., "SSL: lUseSSL con certs reales — saltado",               "skip", "skip" )

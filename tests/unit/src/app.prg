@@ -1293,6 +1293,7 @@ RETURN { ;
       { "D15 request line + header strictness",{|| HIX_TestAuditD15_Run()   } }, ;
       { "D16 dup headers reject+combine",    {|| HIX_TestAuditD16_Run()     } }, ;
       { "D17 drain body any method CL>0",    {|| HIX_TestAuditD17_Run()     } }, ;
+      { "I   config http sincera (2.7.0)",   {|| HIX_TestAuditI_Run()       } }, ;
       { "D18 echo buffer mutex race",        {|| HIX_TestAuditD18_Run()     } }, ;
       { "D20 pool/server lifecycle idempot", {|| HIX_TestAuditD20_Run()     } }, ;
       { "E01 admin mutate same-origin",      {|| HIX_TestAuditE1_Run()      } }, ;

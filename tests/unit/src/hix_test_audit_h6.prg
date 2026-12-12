@@ -123,10 +123,12 @@ RETURN
 STATIC PROCEDURE _TestFwInvalidRecordsErr( hCtx )
    LOCAL cBad := "notanip/foo"
    HIX_FirewallSetup( cBad )
+   // [Instinct 2.6.4 #2] Error msg now wraps the offender ("invalid filter 'xxx'")
+   // so operators can distinguish parse failure from unknown-mode errors.
    HixTU_Check( hCtx, ! HIX_FirewallLastOkForTest() .AND. ;
-                      HIX_FirewallLastErrForTest() == cBad, ;
+                      cBad $ HIX_FirewallLastErrForTest(), ;
       "H6.5 LastOk=.F. + LastErr registra filtro ofensor", ;
-      "F/" + cBad, ;
+      "F/*" + cBad + "*", ;
       iif( HIX_FirewallLastOkForTest(), "T", "F" ) + "/" + ;
       HIX_FirewallLastErrForTest() )
 RETURN

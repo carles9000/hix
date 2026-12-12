@@ -22,6 +22,10 @@ FUNCTION HIX_TestAuditA5_Run()
    LOCAL hCtx := { "total" => 0, "passed" => 0, "failed" => 0, "results" => {} }
    LOCAL oCfgSave
 
+   // [Instinct #3] Admin login requires CSRF/Token slots populated.
+   HIX_KeySet( "csrf",  "test-csrf-secret-a5"  )
+   HIX_KeySet( "token", "test-token-secret-a5" )
+
    HIX_LoadConfig()
    oCfgSave := hb_HClone( HIX_GetConfig() )
 

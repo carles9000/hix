@@ -1,3 +1,18 @@
+2.7    Config HTTP: pool_http read_timeout_ms / keep_alive_max / keep_alive 
+       honored at the hot path (were literals). Worker caches at entry, 
+       zero per-req cost. 3317/3317.
+2.6.4  Instinct 2.6.3 review: keys .tmp now chmod(0600) via POSIX
+       syscall (hb_FSetAttr flags bug); firewall rejects unknown mode;
+       TLS refuses to bind on bad certs. 3306/3306.
+2.6.3  Instinct #3: JWT/Token/CSRF reject empty/invalid keys; new
+       HIX_KeyUsable predicate; startup guard (fail-open by default;
+       env HIX_KEYS_REQUIRED=abort to fail-closed). 3293/3293.
+2.6.2  Instinct #2: HIX_Keys persist only generated/disk slots (user
+       and config secrets stay in RAM); atomic rename + 0600 pre-rename;
+       webroot refusal; corruption fail-closed opt-in. 3281/3281.
+2.6.1  UCurl: TLS verification ON by default (VERIFYPEER=.T.,
+       VERIFYHOST=2) across Run/PostJson/Download/Upload; hOptions
+       honoured in all methods. Opt-out must be explicit.
 2.6    Audited Edition: version bump closing audit dea924d (2026-11-25).
        118/121 risks fixed, 3 deferred. Bug fix: WS connection dropped
        after ~1s idle (THixIO:Read timeout misread as socket error).

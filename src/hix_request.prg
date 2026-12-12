@@ -99,7 +99,7 @@ CLASS THixRequest
    DATA nReadError    INIT HIX_REQ_ERR_NONE
 
    METHOD New( oIO, cIP )
-   METHOD Read()                              // Paso 1: leer oIO → parsea request line + headers
+   METHOD Read( nTimeout )                    // Paso 1: leer oIO → parsea request line + headers
    METHOD ReadBody()                          // Paso 2: leer body raw (lazy, según Content-Length)
    METHOD JsonBody()                          // Body parseado como JSON → hash/array (lazy)
    METHOD FormBody()                          // Body parseado como form-urlencoded → hash (lazy)
@@ -153,14 +153,17 @@ RETURN Self
 // Read — lee del canal IO y parsea request line + headers.
 // Devuelve .F. si el canal falla o la request line es inválida.
 // ------------------------------------------------------------
-METHOD Read() CLASS THixRequest
+METHOD Read( nTimeout ) CLASS THixRequest
 
    LOCAL cRaw, nEnd, cFirstLine, aParts, nQ, nCRLF2
    LOCAL aLines, cLine, nPos, nStart, cConn
    LOCAL cFwd, cReal, cFwdHeader, hFwd, aFwd, cCandidate, cProto
    LOCAL hSeenSingle, cHdrKey, cHdrVal, cTE, cCL, nParsedLen
 
-   cRaw := ::oIO:ReadHeaders()
+   // [2.7.0] nTimeout opcional — el worker lo cachea de pool_http.read_timeout_ms
+   // y lo pasa. Si no se pasa (callers antiguos o tests), ReadHeaders usa su
+   // default HIX_DEFAULT_READ_TIMEOUT.
+   cRaw := ::oIO:ReadHeaders( nTimeout )
 
    IF cRaw == NIL
 

@@ -33,6 +33,10 @@ RETURN { "id" => hEntry["id"], "name" => hEntry["name"], "roles" => hEntry["role
 FUNCTION HIX_TestAuthSession_Run()
    LOCAL hCtx := { "total" => 0, "passed" => 0, "failed" => 0, "results" => {} }
    HIX_MetricsInit()
+   // [Instinct #3] CSRF now requires a usable "csrf" key — empty slots are
+   // rejected by HIX_TokenMake/Valid. Tests that exercise the CSRF middleware
+   // without going through www/config.json must seed the slot explicitly.
+   HIX_KeySet( "csrf", "test-csrf-secret-auth-session" )
    HIX_MwSessionSetup( "HIXSID", 3600, 100, "memory" )
    HIX_MwAuthSetup( {                                       ;
       "bValidate"    => {|u,p| _FakeValidator( u, p )},    ;
