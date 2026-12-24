@@ -50,7 +50,7 @@ RETURN HIX_KeyGet( "token", "" )
 FUNCTION HIX_TokenGenRandom( nLen )
 
    LOCAL nCount, cMsg, cHmac, cChars, cSecret
-   LOCAL cResult, nX, nByte, nHi, nLo, nPos, cRaw
+   LOCAL cResult, nX, nByte, nHi, nLo, nPos, cRaw, cEntropy
 
    hb_default( @nLen, 16 )
 
@@ -64,7 +64,12 @@ FUNCTION HIX_TokenGenRandom( nLen )
    // preserved. Real signing paths (HIX_TokenMake/Valid) still reject
    // empty secrets — this helper only generates a random blob.
    IF ! HIX_KeyUsable( cSecret )
-      cRaw    := HIX_RandBytes( nLen )
+      cRaw := HIX_RandBytes( nLen )
+      // [A-09] CSPRNG ausente → NIL propaga como "" para que el caller
+      // detecte el fallo en vez de recibir un token vacío predecible.
+      IF cRaw == NIL
+         RETURN ""
+      ENDIF
       cResult := ""
       FOR nX := 1 TO nLen
          nByte   := Asc( SubStr( cRaw, nX, 1 ) )
@@ -81,10 +86,15 @@ FUNCTION HIX_TokenGenRandom( nLen )
    hb_mutexUnlock( s_mtxTokCtr )
 
    // [H13] Fuente de entropía: OS CSPRNG (HIX_EntropyChunk → RAND_bytes).
+   // [A-09] NIL en prod sin CSPRNG → rechazamos emitir token.
+   cEntropy := HIX_EntropyChunk()
+   IF cEntropy == NIL
+      RETURN ""
+   ENDIF
    cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
            hb_NToS( hb_MilliSeconds()                 ) + ":" + ;
            hb_NToS( nCount                            ) + ":" + ;
-           HIX_EntropyChunk()
+           cEntropy
 
    cResult := ""
    cHmac   := hb_HMAC_SHA256( cMsg, cSecret )

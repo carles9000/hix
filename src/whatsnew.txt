@@ -1,5 +1,35 @@
-2.7    Config HTTP: pool_http read_timeout_ms / keep_alive_max / keep_alive 
-       honored at the hot path (were literals). Worker caches at entry, 
+2.8    Fase 0 security audit complete. MW_WEB_* pre-built middleware chains
+       (MW_WEB_API, MW_WEB_AUTH, MW_WEB_PUBLIC, MW_WEB_ADMIN). Router
+       comma-separated middleware string. site-docs updated: es/en/it
+       Session 11-param, JWT 5-param, MW_WEB_* catalog. Suite 3553/3553.
+       See changes/2.8.md.
+2.7.7  Claudia tests Router+SSL: inicialización idempotente en aislado.
+       Router llama HIX_RoutesLoad antes del snapshot (mutex NIL →
+       Argument error en Linux); SSL llama HIX_LoadConfig antes de la
+       traza (config vacía → Bound error). Suite 3553/3553. See
+       changes/2.7.7.md.
+2.7.6  Instinct pendents sobre 2.7.5: SSE/long-poll cap per-IP usa
+       oReq:RealIP() (antes cIP, siempre IP del socket); firewall
+       hot-reload copy-on-write — rechazo preserva política anterior;
+       SetFirewall devuelve LOGICAL. Suite 3553/3553. See changes/2.7.6.md.
+2.7.5  Instinct encargo sobre 2.7.4: _Init() retorna .F. en refuse (antes
+       Self → "Argument error conditional" en Start); firewall.required se
+       preserva en el schema (bool/"abort"/"warn"). Suite 3537/3537. See
+       changes/2.7.5.md.
+2.7.4  Instinct 2.7.3 review (6 findings): firewall required+empty, SSE
+       per-IP tras proxy, keys=warn opt-out, app.env enum, WS same-origin
+       scheme, keys 0600 atómico. Suite 3531/3531. See changes/2.7.4.md.
+2.7.3  Post-2a pasada: A-11.N3b fix (POSIX mask octal literal 0x180 vs
+       0600 decimal) + runner ErrorBlock no-interactivo (fin hang CI).
+       Suite 3509/3509 Win · 3508/3508 Linux. See changes/2.7.3.md.
+2.7.2  Fase 0 segunda pasada: gates fail-closed en env=prod unificados
+       (C-01/A-02/A-05/A-08/A-09/A-10), CI Linux (A-04), pentest 36/36.
+       Suite 3509/3509 Win · 3508/3508 Linux. See changes/2.7.2.md.
+2.7.1  Security audit closure (34 findings on 2.7.0): 21 fixes + 13 deferrals.
+       M-04 AES-256-GCM, M-10 WS Origin, M-11 blacklist, M-13/M-14 TLS.
+       Suite 3374/3376. See changes/2.7.1.md.
+2.7    Config HTTP: pool_http read_timeout_ms / keep_alive_max / keep_alive
+       honored at the hot path (were literals). Worker caches at entry,
        zero per-req cost. 3317/3317.
 2.6.4  Instinct 2.6.3 review: keys .tmp now chmod(0600) via POSIX
        syscall (hb_FSetAttr flags bug); firewall rejects unknown mode;

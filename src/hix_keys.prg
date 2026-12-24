@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_keys.prg
   Author.....: Carles Aubia Floresvi (Charly 9000)
   Created....: 2026-05-29
@@ -43,6 +43,11 @@
 
 #INCLUDE "hix_logger.ch"
 #INCLUDE "hbdyn.ch"
+
+// [A-02 segunda pasada] Longitud mínima de clave aceptada en prod.
+// 32 caracteres = HMAC-SHA256 recomendación mínima de material. Core
+// slots regeneran con 64 hex cuando esta regla rechaza la del disco.
+#DEFINE HIX_KEY_MIN_LEN_PROD 32
 
 STATIC s_hKeys    := { => }
 // [A11] Source tag per slot: "user" | "config" | "disk" | "generated".
@@ -89,6 +94,9 @@ RETURN
 #include "hbapi.h"
 #if ! defined( HB_OS_WIN )
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #endif
 
 HB_FUNC( HIX_KEYSCHMOD600 )
@@ -103,6 +111,96 @@ HB_FUNC( HIX_KEYSCHMOD600 )
       return;
    }
    hb_retl( chmod( pszFile, S_IRUSR | S_IWUSR ) == 0 );
+#endif
+}
+
+// [2a pasada A-11.N3b] Read the real POSIX mode bits (st_mode & 0777)
+// of a file via stat(2). Needed by tests that assert ".hix-keys.json is
+// mode 0600 on disk" — hb_vfAttrGet returns Harbour HB_FA_* attributes
+// (always 0 on regular Linux files), not POSIX mode. On Windows there is
+// no POSIX mode: return -1 so callers can skip the check.
+HB_FUNC( HIX_KEYSPOSIXMODE )
+{
+#if defined( HB_OS_WIN )
+   hb_retni( -1 );
+#else
+   const char * pszFile = hb_parc( 1 );
+   struct stat st;
+   if( pszFile == NULL || stat( pszFile, &st ) != 0 )
+   {
+      hb_retni( -1 );
+      return;
+   }
+   hb_retni( ( int ) ( st.st_mode & 0777 ) );
+#endif
+}
+
+// [Instinct I-04 / 2.7.4] Atomic secure write: open(O_CREAT|O_WRONLY|O_TRUNC, 0600)
+// + write. Removes the "write-then-chmod" race window where the tmp file
+// briefly exists with default perms (typically 0644) containing secret
+// material. On Windows we fall back to Harbour's hb_MemoWrit via a
+// nested HB_FUNC_EXEC — directory ACL governs file access, and the
+// one-shot win_acl warning in _HixKeysPersistToDisk already surfaces it.
+HB_FUNC( HIX_KEYSWRITESECURE )
+{
+#if defined( HB_OS_WIN )
+   /* No POSIX mode on Windows — caller logs the win_acl warning. */
+   hb_retl( HB_FALSE );
+#else
+   const char * pszFile = hb_parc( 1 );
+   const char * pszData = hb_parc( 2 );
+   HB_SIZE      nLen    = hb_parclen( 2 );
+   int          fd, rc;
+   HB_SIZE      nWrote  = 0;
+
+   if( pszFile == NULL || pszData == NULL )
+   {
+      hb_retl( HB_FALSE );
+      return;
+   }
+
+   fd = open( pszFile, O_CREAT | O_WRONLY | O_TRUNC, S_IRUSR | S_IWUSR );
+   if( fd < 0 )
+   {
+      hb_retl( HB_FALSE );
+      return;
+   }
+
+   /* Re-apply chmod to guard against umask/filesystem quirks that mask
+      the mode at open time (umask 022 only masks world+group bits, so
+      0600 should be safe, but belt-and-braces). */
+   rc = fchmod( fd, S_IRUSR | S_IWUSR );
+   if( rc != 0 )
+   {
+      close( fd );
+      unlink( pszFile );
+      hb_retl( HB_FALSE );
+      return;
+   }
+
+   while( nWrote < nLen )
+   {
+      ssize_t n = write( fd, pszData + nWrote, nLen - nWrote );
+      if( n < 0 )
+      {
+         if( errno == EINTR )
+            continue;
+         close( fd );
+         unlink( pszFile );
+         hb_retl( HB_FALSE );
+         return;
+      }
+      nWrote += ( HB_SIZE ) n;
+   }
+
+   if( close( fd ) != 0 )
+   {
+      unlink( pszFile );
+      hb_retl( HB_FALSE );
+      return;
+   }
+
+   hb_retl( HB_TRUE );
 #endif
 }
 #pragma ENDDUMP
@@ -199,9 +297,14 @@ FUNCTION HIX_KeysLoadFromAppConfig()
    // [A11] Step 4 — CSPRNG for any remaining empty core slot. Keys are
    // 256-bit (64 hex) from OpenSSL RAND_bytes, not time-based HMAC. After
    // generating, persist the full set so a restart keeps tokens valid.
+   //
+   // [A-02] Extendido para reemplazar también claves no-usables
+   // (vacías, cortas, patrón publicado "H!x@..."). Antes solo rellenaba
+   // slots literalmente vacíos; un config.json con el default publicado
+   // pasaba a los engines y HMAC firmaba con un secreto conocido.
    FOR EACH cName IN s_aCoreSlots
 
-      IF Empty( hb_HGetDef( s_hKeys, cName, "" ) )
+      IF ! HIX_KeyUsable( hb_HGetDef( s_hKeys, cName, "" ) )
 
          s_hKeys[ cName ]    := _HixGenKey()
          s_hSources[ cName ] := "generated"
@@ -242,28 +345,51 @@ FUNCTION HIX_KeysLoadFromAppConfig()
 RETURN nCount
 
 // ============================================================
-// [Instinct #2 §3.4] Reads the operator preference: env takes
-// priority over config.json > keys._on_corrupt. Default: fail-open
-// (regenerate) so dev convenience is preserved.
+// [Instinct #2 §3.4 / A-06 segunda pasada] Reads the operator
+// preference for corrupt key store.
+//
+// Priority:
+//   1) env HIX_KEYS_ON_CORRUPT=abort|warn (cualquier otro valor se
+//      ignora y se cae al siguiente nivel).
+//   2) config.json > keys._on_corrupt = "abort" | "warn".
+//   3) Default: abort en app.env=prod, fail-open en cualquier otro env.
+//
+// La segunda pasada invierte el default previo (siempre fail-open) para
+// evitar que un store corrupto en prod regenere claves silenciosamente —
+// perdería sesiones y tokens sin aviso visible.
 // ============================================================
 STATIC FUNCTION _HixKeysOnCorruptAbort()
 
    LOCAL cEnv := hb_GetEnv( "HIX_KEYS_ON_CORRUPT" )
+   LOCAL cNorm
    LOCAL hKeys, cPolicy
 
-   IF ! Empty( cEnv )
-      RETURN Lower( AllTrim( cEnv ) ) == "abort"
+   IF HB_ISSTRING( cEnv ) .AND. ! Empty( cEnv )
+      cNorm := Lower( AllTrim( cEnv ) )
+      IF cNorm == "abort"
+         RETURN .T.
+      ENDIF
+      IF cNorm == "warn"
+         RETURN .F.
+      ENDIF
    ENDIF
 
    hKeys := HIX_ConfigApp( "keys", NIL )
    IF HB_ISHASH( hKeys )
       cPolicy := hb_HGetDef( hKeys, "_on_corrupt", "" )
       IF HB_ISSTRING( cPolicy )
-         RETURN Lower( AllTrim( cPolicy ) ) == "abort"
+         cNorm := Lower( AllTrim( cPolicy ) )
+         IF cNorm == "abort"
+            RETURN .T.
+         ENDIF
+         IF cNorm == "warn"
+            RETURN .F.
+         ENDIF
       ENDIF
    ENDIF
 
-RETURN .F.
+   // Default: abort en prod, fail-open en dev.
+   RETURN Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod"
 
 // ============================================================
 // _HixGenKey — 256-bit crypto-strong key (64 hex). Uses OpenSSL
@@ -500,6 +626,19 @@ STATIC FUNCTION _HixKeysPersistToDisk()
 
       cJson := hb_jsonEncode( hOut, .T. )
 
+      // [Instinct I-06 / 2.7.4] Atomic secure write on POSIX:
+      // open(O_CREAT|O_WRONLY|O_TRUNC, 0600) + write en una syscall,
+      // elimina la ventana "contenido con 0644 durante N ms" que había
+      // entre hb_MemoWrit y HIX_KeysChmod600. En Windows la función
+      // devuelve .F. (no hay POSIX mode) y caemos al flujo clásico
+      // hb_MemoWrit — la ACL de directorio gobierna la lectura y
+      // s_lWinAclWarned ya avisa al operador.
+#if ! defined( __PLATFORM__WINDOWS )
+      IF ! HIX_KeysWriteSecure( cTmp, cJson )
+         Break( ErrorNew( "HIX_Keys", 0, 0, "HIX_KeysWriteSecure", ;
+                          "secure write failed for '" + cTmp + "' — original store preserved" ) )
+      ENDIF
+#else
       // [Instinct 2.6.4 #1] Check hb_MemoWrit return. On failure (disk
       // full, permission denied, path invalid), leave the existing cFile
       // untouched — do NOT proceed to rename, do NOT erase anything.
@@ -509,9 +648,9 @@ STATIC FUNCTION _HixKeysPersistToDisk()
       ENDIF
 
       // [Instinct #2 §3.2 / 2.6.4 #1] Apply POSIX 0600 to the TEMP file
-      // before rename. Uses chmod(2) directly (not hb_FSetAttr which takes
-      // HB_FA_* flags, not a POSIX mode). On Windows the call is a no-op.
+      // before rename. On Windows the call is a no-op returning .T.
       HIX_KeysChmod600( cTmp )
+#endif
 
       // [Instinct #2 §3.3] Atomic rename-replace — no FErase window.
       IF ! _HixKeysAtomicRename( cTmp, cFile )
@@ -644,6 +783,23 @@ RETURN s_lPersistOk
 FUNCTION HIX_KeysDiskCorrupt()
 RETURN s_lDiskCorrupt
 
+// [A-06] Expuesto para tests — mismo predicado que usa
+// _HixKeysEnsureCore para decidir si aborta o regenera.
+FUNCTION HIX_KeysOnCorruptAbortForTest()
+RETURN _HixKeysOnCorruptAbort()
+
+// [A-06] Test hook — permite forzar s_lDiskCorrupt sin tener
+// que poner un .hix-keys.json corrupto en disco durante el test.
+FUNCTION HIX_KeysSetDiskCorruptForTest( lNew )
+
+   LOCAL lPrev := s_lDiskCorrupt
+
+   IF HB_ISLOGICAL( lNew )
+      s_lDiskCorrupt := lNew
+   ENDIF
+
+RETURN lPrev
+
 // ============================================================
 // [A11] HIX_KeysFileForTest — override the persistence file path.
 // Pass "" to clear the override. Test-only helper.
@@ -681,4 +837,41 @@ RETURN NIL
 // Centralises the rule so a new engine cannot forget it.
 // ============================================================
 FUNCTION HIX_KeyUsable( cKey )
-RETURN HB_ISSTRING( cKey ) .AND. Len( AllTrim( cKey ) ) > 0
+
+   LOCAL cClean
+   LOCAL cEnv
+
+   IF ! HB_ISSTRING( cKey )
+      RETURN .F.
+   ENDIF
+
+   cClean := AllTrim( cKey )
+
+   IF Len( cClean ) == 0
+      RETURN .F.
+   ENDIF
+
+   // [A-02] Rechazo del patrón publicado "H!x@" presente en los
+   // defaults y ejemplos del repo. Una app que copie un ejemplo a prod
+   // no debe firmar JWT/CSRF con un secreto conocido en Internet.
+   IF "H!x@" $ cClean
+      RETURN .F.
+   ENDIF
+
+   // [A-02 segunda pasada] Longitud mínima en prod: 32 caracteres
+   // (post-trim). HMAC-SHA256 recomienda ≥32 bytes de material. En dev
+   // seguimos aceptando claves cortas para no romper fixtures ni tests
+   // legítimos que firman con secretos pequeños a propósito. El loop
+   // de core slots regenera automáticamente (64 hex) si HIX_KeyUsable
+   // rechaza, de modo que en prod toda clave débil se sustituye de
+   // facto por una generada con CSPRNG.
+   IF Len( cClean ) < HIX_KEY_MIN_LEN_PROD
+
+      cEnv := Lower( AllTrim( UConfig( "app", "env", "prod" ) ) )
+      IF cEnv == "prod"
+         RETURN .F.
+      ENDIF
+
+   ENDIF
+
+RETURN .T.

@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: wdo_pg.prg
   Author.....: Charly 9000
   Created....: 2026-10-18
@@ -311,6 +311,15 @@ METHOD Open() CLASS WDO_PG
       //  statement_timeout is in milliseconds. Set via `options`.
       cConnStr += " options='-c statement_timeout=" + ;
                   hb_NToS( ::nReadTimeout * 1000 ) + "'"
+   ENDIF
+
+   //  M-14: fuera de loopback, si el caller no fijo sslmode explicito,
+   //  defaultear a `require`. Impide que libpq degrade silenciosamente a
+   //  TCP plano cuando el servidor remoto rechaza TLS. En loopback se
+   //  mantiene el default libpq (`prefer`) para no romper desarrollos.
+   IF Empty( ::cSslMode ) .AND. ! _WdoPgHostIsLoopback( ::cServer )
+      ::cSslMode := "require"
+      _d( "WDO_PG: sslmode default -> 'require' (host no-loopback)" )
    ENDIF
 
    IF ! Empty( ::cSslMode )
@@ -1522,6 +1531,19 @@ FUNCTION _WdoPgValidEncoding( cEnc )
                   "JOHAB|UHC|"
 
 RETU ( "|" + cUp + "|" ) $ cList
+
+//	-------------------------------------------------------  //
+//  M-14: host loopback -> acepta plaintext por defecto.
+//  Cualquier otro host (IP publica, hostname) obliga TLS salvo
+//  override explicito del operador.
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoPgHostIsLoopback( cHost )
+
+   LOCAL cLow := Lower( AllTrim( cHost ) )
+
+RETU cLow == "localhost" .OR. cLow == "127.0.0.1" .OR. cLow == "::1" .OR. ;
+     Left( cLow, 4 ) == "127."
 
 //	-------------------------------------------------------  //
 //  [G12] Devuelve .T. si el sslmode fuerza TLS con validación

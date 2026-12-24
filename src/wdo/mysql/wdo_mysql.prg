@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: wdo_mysql.prg
   Author.....: Charly 9000
   Created....: 2026-09-27
@@ -382,6 +382,15 @@ METHOD Open() CLASS WDO_MySql
    ENDIF
    IF ::nConnectTimeout > 0
       ::mysql_options( MYSQL_OPT_CONNECT_TIMEOUT, ::nConnectTimeout )
+   ENDIF
+
+   //  M-14: fuera de loopback, forzar ssl_mode=require cuando el
+   //  caller no lo haya fijado. libmysql por defecto negocia sin TLS y
+   //  acepta downgrade. En loopback dejamos el default (sin TLS) para
+   //  no complicar desarrollos.
+   IF Empty( ::cSslMode ) .AND. ! _WdoMySqlHostIsLoopback( ::cServer )
+      ::cSslMode := "require"
+      _d( "WDO_MySql: ssl_mode default -> 'require' (host no-loopback)" )
    ENDIF
 
    //  SSL/TLS: register cert paths + set enforcement mode BEFORE connect.
@@ -1726,6 +1735,32 @@ STATIC FUNCTION _WdoMySqlSslModeValue( cMode )
 
 RETURN SSL_MODE_REQUIRED
 
+//	-------------------------------------------------------  //
+//  M-14: host loopback -> acepta plaintext por defecto.
+//  Cualquier otro host obliga ssl_mode=require salvo override
+//  explicito del operador (cualquier valor fijado vence al default).
+//	-------------------------------------------------------  //
+
+FUNCTION _WdoMySqlHostIsLoopback( cHost )
+
+   LOCAL cLow := Lower( AllTrim( cHost ) )
+
+RETU cLow == "localhost" .OR. cLow == "127.0.0.1" .OR. cLow == "::1" .OR. ;
+     Left( cLow, 4 ) == "127."
+
+//	-------------------------------------------------------  //
+//  SQL escape for MySQL/MariaDB.
+//
+//  M-09 WARNING: text-level escape es un FOOTGUN. No cubre:
+//    - literales numericos sin comillas (`id=` + input → 1 OR 1=1).
+//    - identificadores (table/column names).
+//    - charsets no-ASCII donde backslash puede formar byte-pair valido
+//      (p.ej. GBK) — mysql_real_escape_string resuelve esto a nivel C,
+//      StrTran no.
+//    - NULL bytes dentro del input.
+//  Preferir `Prepare(...)` + `Bind(...)` (prepared statements server-
+//  side) o `PrepareBin`. Esta funcion existe para flujos legacy; en
+//  codigo nuevo tratarla como deprecated.
 //	-------------------------------------------------------  //
 
 FUNCTION wdo_addslashes( c )

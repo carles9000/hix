@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_audit_e5.prg
   Author.....: Charly 9000
   Created....: 2026-11-29
@@ -53,9 +53,10 @@ RETURN
 
 
 STATIC PROCEDURE _E5_NoCallback( hCtx )
+   // [A-10] fail-closed: sin callback registrado se rechaza.
    HIX_LpChannelAuthSet( NIL )
-   HixTU_Check( hCtx, HIX_LpChannelAuthCheck( NIL, "any" ), ;
-      "E5: sin callback -> abierto (backward compat)", .T., .F. )
+   HixTU_Check( hCtx, ! HIX_LpChannelAuthCheck( NIL, "any" ), ;
+      "E5: sin callback -> denegado (A-10 fail-closed)", .T., .F. )
 RETURN
 
 STATIC PROCEDURE _E5_Allow( hCtx )
@@ -79,8 +80,9 @@ STATIC PROCEDURE _E5_PerChannel( hCtx )
 RETURN
 
 STATIC PROCEDURE _E5_Unset( hCtx )
+   // [A-10] reset a NIL vuelve al estado fail-closed por defecto.
    HIX_LpChannelAuthSet( {|oReq, cCh| .F. } )
    HIX_LpChannelAuthSet( NIL )
-   HixTU_Check( hCtx, HIX_LpChannelAuthCheck( NIL, "any" ), ;
-      "E5: reset a NIL -> abierto de nuevo", .T., .F. )
+   HixTU_Check( hCtx, ! HIX_LpChannelAuthCheck( NIL, "any" ), ;
+      "E5: reset a NIL -> fail-closed por defecto", .T., .F. )
 RETURN

@@ -147,6 +147,6 @@ with `"key": ""`:
 del www\data\demo.db www\data\demo.db-wal www\data\demo.db-shm
 ```
 
-See `.claude/rules/hix_bible.md` §18 for the full API reference
+See the HIX Bible §18 for the full API reference
 (`Rekey`, `GetCipherInfo`, DLL override env vars, wrong-key
 detection flow).

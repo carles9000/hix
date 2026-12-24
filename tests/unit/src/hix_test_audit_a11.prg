@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_audit_a11.prg
   Author.....: Charly 9000
   Created....: 2026-11-26
@@ -378,7 +378,7 @@ STATIC PROCEDURE _TestN3_GeneratedPerms( hCtx )
 
    LOCAL cFile
 #if ! defined( __PLATFORM__WINDOWS )
-   LOCAL nAttr := 0
+   LOCAL nMode
 #endif
 
    _ResetKeys()
@@ -391,10 +391,15 @@ STATIC PROCEDURE _TestN3_GeneratedPerms( hCtx )
       "A11.N3a disk store written", "exists", iif( File( cFile ), "exists", "MISSING" ) )
 
 #if ! defined( __PLATFORM__WINDOWS )
-   hb_vfAttrGet( cFile, @nAttr )
-   HixTU_Check( hCtx, hb_bitAnd( nAttr, 0777 ) == 0600, ;
-      "A11.N3b POSIX permissions == 0600", "0600", ;
-      hb_NToS( hb_bitAnd( nAttr, 0777 ) ) )
+   // [2a pasada A-11.N3b] hb_vfAttrGet lee atributos Harbour (HB_FA_*),
+   // no modo POSIX: en Linux devuelve 0 para ficheros regulares y el assert
+   // 0 == 0600 falla aunque chmod(2) sea correcto. HIX_KeysPosixMode llama
+   // a stat(2) y devuelve st_mode & 0777.
+   // OJO: en Harbour 0600 se parsea como decimal (seiscientos), no octal.
+   // Comparar contra 0x180 (= 384 = 0o600 real).
+   nMode := HIX_KeysPosixMode( cFile )
+   HixTU_Check( hCtx, nMode == 0x180, ;
+      "A11.N3b POSIX permissions == 0600 (oct)", "384 (0o600)", hb_NToS( nMode ) )
 #else
    // On Windows the file-level ACL is not touched by Harbour. We can
    // still prove the write succeeded and the file is both readable and

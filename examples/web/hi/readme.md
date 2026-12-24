@@ -1,7 +1,7 @@
 # Readme !
 
-This HIX feature demonstration program was created entirely using Claude Code; 
-I simply gave instructions on what each module should do.
+This HIX feature demonstration program was developed interactively;
+each module was built from functional specifications.
 
 
 1.- Adjust the paths of compilation files

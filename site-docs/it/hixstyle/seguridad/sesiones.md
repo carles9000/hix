@@ -68,16 +68,20 @@ hash di dati per quel client.
 
 ```clipper
 HIX_MwSessionSetup( ;
-   "HIXSID",     ;   // nome del cookie
-   3600,         ;   // TTL in secondi (1 ora)
-   60,           ;   // GC: pulisci gli scaduti ogni N chiamate
-   "memory",     ;   // storage: "memory" | "file"
-   "sessions/",  ;   // path (solo se storage="file")
-   "sess_",      ;   // prefisso file
-   .F.,          ;   // cifra
-   "",           ;   // seed di cifratura
-   7 )               // durata del cookie in giorni
+   "HIXSID",     ;   // cName        - nome del cookie
+   3600,         ;   // nTtl         - TTL di inattività in secondi (1 ora)
+   60,           ;   // nGcEvery     - GC: pulisci gli scaduti ogni N chiamate
+   "memory",     ;   // cStorage     - "memory" | "file"
+   "sessions/",  ;   // cPath        - directory (solo se storage="file")
+   "sess_",      ;   // cPrefix      - prefisso file
+   .F.,          ;   // lCrypt       - cifra i file di sessione
+   "",           ;   // cSeed        - chiave di cifratura (lCrypt=.T.)
+   7,            ;   // nGcDays      - GC file orfani più vecchi di N giorni
+   86400,        ;   // nMaxLife     - durata massima assoluta in secondi (default 86400 = 24h)
+   300 )             // nGcIntervalS - GC periodico in secondi; 0=disabilitato (default 300)
 ```
+
+Gli ultimi due parametri sono opzionali — ometterli usa i default indicati sopra.
 
 ### Dall'app - convenzione Fenix
 
@@ -250,7 +254,7 @@ sono cifrati con il `seed`. Senza il seed corretto non possono essere letti.
 
 ```clipper
 HIX_MwSessionSetup( "HIXSID", 3600, 60, "file", "sessions/", "sess_", ;
-                    .T., "chiave_segreta_di_app", 7 )
+                    .T., "chiave_segreta_di_app", 7, 86400, 300 )
 ```
 
 > ⚠️ Cambiare il seed invalida tutte le sessioni esistenti.

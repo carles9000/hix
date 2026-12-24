@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_hixstyle_acl.prg
   Author.....: Charly 9000
   Created....: 2026-07-13
@@ -363,11 +363,18 @@ STATIC PROCEDURE _RootBlocked( hCtx, cRoot )
    HixTU_Check( hCtx, oReq:nStatus == 200, ;
       "ACL: /public/img/logo.png sirve con raíz cerrada", "200", hb_NToS( oReq:nStatus ) )
 
-   // Modo clásico (sin AllowDir) — comportamiento sin cambios
+   // Modo clásico (sin AllowDir): post-M-11 el .json está en la
+   // blacklist global de extensiones, luego tambien 403. El test clásico
+   // de "root abierto" lo reconfirmamos con un .txt (no sensible) que
+   // sí sigue sirviéndose en modo sin whitelist.
    oDisp := THixDispatcher():New( cRoot )
    oReq  := _Dispatch( oDisp, "/config.json" )
+   HixTU_Check( hCtx, oReq:nStatus == 403, ;
+      "ACL: modo clásico aún bloquea .json (M-11)", "403", hb_NToS( oReq:nStatus ) )
+
+   oReq  := _Dispatch( oDisp, "/secret.txt" )
    HixTU_Check( hCtx, oReq:nStatus == 200, ;
-      "ACL: modo clásico sirve root (sin whitelist)", "200", hb_NToS( oReq:nStatus ) )
+      "ACL: modo clásico sirve .txt sin whitelist", "200", hb_NToS( oReq:nStatus ) )
 RETURN
 
 // -------------------------------------------------------

@@ -1351,13 +1351,15 @@ FUNCTION HIX_SetCookie( oReq, cName, cVal, nMaxAge, cSameSite )
       cSameSite := _A14SameSiteCanon( cSameSite )
    ENDIF
 
-   // [A14] Secure según estado del servidor TLS, no per-request. Un health
-   // check HTTP sobre un server con certificado activo también debe emitir
-   // Secure — el navegador respeta la directiva sobre HTTPS y evita
-   // downgrade. SameSite=None exige Secure por RFC6265bis: si el server no
-   // es HTTPS degradamos silenciosamente a Lax para no emitir cookies que
-   // el browser descartaría.
-   lSecure := HIX_IsHttpsServer()
+   // [A14 + M-13] Secure segun estado real: el request puede llegar
+   // por HTTPS via proxy (X-Forwarded-Proto: https) aunque el listener
+   // local sea HTTP plano. Sin mirar oReq:IsHttps() emitiriamos cookies
+   // sin Secure en topologias clasicas detras de un reverse proxy TLS —
+   // vulnerable a MITM entre browser y proxy. Fallback a HIX_IsHttpsServer
+   // cubre el caso del listener TLS directo (y health-checks HTTP sobre
+   // cert activo). SameSite=None exige Secure por RFC6265bis.
+   lSecure := ( ValType( oReq ) == "O" .AND. oReq:IsHttps() ) .OR. ;
+              HIX_IsHttpsServer()
    IF cSameSite == "None" .AND. ! lSecure
       cSameSite := "Lax"
       lw( "HIX_SetCookie: SameSite=None requiere Secure — degradado a Lax" )

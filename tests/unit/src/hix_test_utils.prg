@@ -100,6 +100,7 @@ CLASS TMockRequest
    DATA cRawBody        INIT ""
    DATA oIO             INIT NIL
    DATA cProtoScheme    INIT ""   // "" | "https" — controla IsHttps() en tests
+   DATA cQuery          INIT ""   // query string sin "?" — paralelo a THixRequest:cQuery
    DATA oEchoMutex      INIT NIL  // [D18] se crea en New() — fallback NIL para tests legacy
 
    METHOD New( cPath, cMethod )
@@ -115,6 +116,7 @@ CLASS TMockRequest
    METHOD JsonBody()
    METHOD Redirect( cUrl )
    METHOD RealIP()    INLINE ::cIP
+   METHOD RealHost()  INLINE ::Header( "host", "" )
    METHOD IsHttps()   INLINE ::cProtoScheme == "https"
    // [E1] HIX_AdminMutateCheck llama oReq:Scheme() para construir el
    // expected origin. El mock refleja cProtoScheme como la clase real.

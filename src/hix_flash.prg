@@ -47,13 +47,25 @@ ENDCLASS
 
 METHOD New( cFormId ) CLASS TFlash
 
-   LOCAL hFlash
+   LOCAL hFlash, cEntropy
 
    ::oSess   := USession()
    ::lDirty  := .F.
    // [H13] Entropía del formId: OS CSPRNG (HIX_EntropyChunk → RAND_bytes).
-   ::cFormId := IF( ! Empty( cFormId ), cFormId, ;
-      hb_MD5( hb_ntos( Int( hb_TToSec( hb_DateTime() ) ) ) + HIX_EntropyChunk() ) )
+   // [A-09] Sin CSPRNG en prod HIX_EntropyChunk devuelve NIL. Caemos a
+   // un formId determinista basado solo en timestamp — colisionable pero
+   // marcado para que el caller detecte el degradado si lo audita.
+   IF ! Empty( cFormId )
+      ::cFormId := cFormId
+   ELSE
+      cEntropy := HIX_EntropyChunk()
+      IF cEntropy == NIL
+         ::cFormId := "noent-" + hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ;
+                      "-" + hb_NToS( hb_MilliSeconds() )
+      ELSE
+         ::cFormId := hb_MD5( hb_ntos( Int( hb_TToSec( hb_DateTime() ) ) ) + cEntropy )
+      ENDIF
+   ENDIF
 
    // Carga el bag completo de _flash una sola vez
    hFlash := ::oSess:Get( FLASH_SESSION_KEY )

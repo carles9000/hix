@@ -1,4 +1,6 @@
-mkdocs>=1.6
-mkdocs-material>=9.5
-mkdocs-static-i18n>=1.2
-pygments>=2.18
+# Muse M-05: pins exactos. Renovar con `pip-compile` o manualmente;
+# evita que un push de upstream altere la build de docs sin aviso.
+mkdocs==1.6.1
+mkdocs-material==9.5.44
+mkdocs-static-i18n==1.2.3
+pygments==2.18.0

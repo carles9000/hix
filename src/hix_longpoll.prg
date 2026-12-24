@@ -221,7 +221,8 @@ FUNCTION HIX_LpChannelAuthCheck( oReq, cChannel )
 
    IF s_bLpChannelAuth == NIL
 
-      RETURN .T.
+      lw( "LongPoll: no channel auth callback — denying " + hb_CStr( cChannel ) )
+      RETURN .F.
 
    ENDIF
 

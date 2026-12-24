@@ -127,7 +127,7 @@
   },
   "firewall":
   {
-    "mode": "blacklist",
+    "mode": "disabled",
     "filter": ""
   },
   "hixstyle":

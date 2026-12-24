@@ -190,9 +190,18 @@ RETURN NIL
 // ============================================================
 STATIC FUNCTION _HixSessionAutoKey()
 
-   LOCAL cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
-                 hb_NToS( hb_MilliSeconds()                  ) + ":" + ;
-                 HIX_EntropyChunk()
+   LOCAL cEntropy, cMsg
+
+   // [A-09] Sin CSPRNG no derivamos clave: devolvemos "" para que el
+   // setup siga el camino del guard de arranque (prod: abortar).
+   cEntropy := HIX_EntropyChunk()
+   IF cEntropy == NIL
+      RETURN ""
+   ENDIF
+
+   cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
+           hb_NToS( hb_MilliSeconds()                  ) + ":" + ;
+           cEntropy
 
 RETURN hb_HMAC_SHA256( cMsg, "hix-session-init" )
 
@@ -299,6 +308,14 @@ FUNCTION HIX_MwSession( oCtx )
       IF hEntry == NIL
 
          cSid   := _HixSessionNewId()
+         // [A-09] SID vacío = CSPRNG no disponible en prod. Rechazamos
+         // crear la sesión: sin identificador no cifrable el middleware falla
+         // cerrado en vez de emitir un SID predecible.
+         IF Empty( cSid )
+            oCtx:lHandled := .T.
+            oCtx:oReq:Respond( { "error" => "no_entropy" }, 503, "json" )
+            RETURN .F.
+         ENDIF
          hEntry := { "exp" => _HixSessionExp( nNow ), "created" => nNow, "data" => { => } }
          lNew   := .T.
 
@@ -331,7 +348,15 @@ FUNCTION HIX_MwSession( oCtx )
 
       IF hEntry == NIL
 
-         cSid   := _HixSessionNewId()
+         cSid := _HixSessionNewId()
+         // [A-09] CSPRNG fail-closed: sin SID no se crea la entrada
+         // ni se emite la cookie. Fuera del mutex antes de responder.
+         IF Empty( cSid )
+            hb_mutexUnlock( s_mtxStore )
+            oCtx:lHandled := .T.
+            oCtx:oReq:Respond( { "error" => "no_entropy" }, 503, "json" )
+            RETURN .F.
+         ENDIF
          hEntry := { "exp" => _HixSessionExp( nNow ), "created" => nNow, "data" => { => } }
          s_hStore[ cSid ] := hEntry
          lNew   := .T.
@@ -612,6 +637,12 @@ FUNCTION HIX_SessionRotate( oCtx )
 
    cOldSid := oCtx:hData[ "_sid" ]
    cNewSid := _HixSessionNewId()
+   // [A-09] Sin CSPRNG no rotamos: mantener el SID antiguo es más
+   // seguro que crear uno predecible tras un privilege change.
+   IF Empty( cNewSid )
+      le( "HIX_SessionRotate abortado: CSPRNG no disponible (A-09)" )
+      RETURN NIL
+   ENDIF
    nNow    := _HixNow()
 
    // [A7] Preservar la marca "created" del SID antiguo. Rotar NO debe
@@ -788,7 +819,7 @@ RETURN cSid
 // unpredictable without the session key — closes weak-RNG enumeration (A1.11).
 STATIC FUNCTION _HixSessionNewId()
 
-   LOCAL nCount, cMsg, cKey
+   LOCAL nCount, cMsg, cKey, cEntropy
 
    IF s_mtxSidCtr == NIL ; s_mtxSidCtr := hb_mutexCreate() ; ENDIF
 
@@ -797,13 +828,21 @@ STATIC FUNCTION _HixSessionNewId()
    nCount := s_nSidCounter
    hb_mutexUnlock( s_mtxSidCtr )
 
+   // [A-09] CSPRNG ausente en prod → NIL. Rechazamos emitir SID antes
+   // que entregar uno predecible: la sesión queda sin identificador y el
+   // caller debe tratarlo como fallo de arranque de sesión.
+   cEntropy := HIX_EntropyChunk()
+   IF cEntropy == NIL
+      RETURN ""
+   ENDIF
+
    // [§3 A1.15/16] sin fallback hardcodeado — clave configurada o vacía
    cKey := s_cSeed
    // [H13] Fuente de entropía: OS CSPRNG (HIX_EntropyChunk → RAND_bytes).
    cMsg := hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) ) + ":" + ;
            hb_NToS( hb_MilliSeconds()                 ) + ":" + ;
            hb_NToS( nCount                            ) + ":" + ;
-           HIX_EntropyChunk()
+           cEntropy
 
 RETURN hb_HMAC_SHA256( cMsg, cKey )
 
@@ -996,31 +1035,41 @@ STATIC FUNCTION _HixSessionFileLoad( cSid, nNow )
          BREAK
       ENDIF
 
-      // Format: base64( HMAC_HEX "|" payload ) where payload may be
-      // Blowfish-encrypted JSON. HMAC is computed on the raw payload bytes
-      // (Encrypt-then-MAC) so tampering detection runs before decryption (A1.18).
-      cData := hb_base64Decode( cData )
+      // M-04: formato AEAD (AES-256-GCM) con prefijo "A1|" antes del
+      // base64. El tag GCM autentica el payload → no hace falta HMAC extra.
+      // Convive con el formato legacy (base64(HMAC|Blowfish(JSON))).
+      IF Left( cData, 3 ) == "A1|"
+         cData := HIX_AeadOpen( HIX_AeadKeyFromSeed( s_cSeed ), ;
+                                hb_base64Decode( SubStr( cData, 4 ) ) )
+         IF ! HB_ISSTRING( cData ) .OR. Empty( cData )
+            lw( "Session file: AEAD open failed — rejecting " + cSid )
+            HIX_SafeErase( cFile )
+            BREAK
+         ENDIF
+      ELSE
+         cData := hb_base64Decode( cData )
 
-      nSep := At( "|", cData )
+         nSep := At( "|", cData )
 
-      IF nSep == 0
-         // Legacy format without MAC — reject to prevent deserialization attacks.
-         lw( "Session file: no MAC — rejecting " + cSid )
-         HIX_SafeErase( cFile )
-         BREAK
-      ENDIF
+         IF nSep == 0
+            // Legacy format without MAC — reject to prevent deserialization attacks.
+            lw( "Session file: no MAC — rejecting " + cSid )
+            HIX_SafeErase( cFile )
+            BREAK
+         ENDIF
 
-      cMac  := Left( cData, nSep - 1 )
-      cData := SubStr( cData, nSep + 1 )
+         cMac  := Left( cData, nSep - 1 )
+         cData := SubStr( cData, nSep + 1 )
 
-      IF ! HIX_TokenConstantEq( cMac, hb_HMAC_SHA256( cData, s_cSeed ) )
-         lw( "Session file: HMAC mismatch — rejecting " + cSid )
-         HIX_SafeErase( cFile )
-         BREAK
-      ENDIF
+         IF ! HIX_TokenConstantEq( cMac, hb_HMAC_SHA256( cData, s_cSeed ) )
+            lw( "Session file: HMAC mismatch — rejecting " + cSid )
+            HIX_SafeErase( cFile )
+            BREAK
+         ENDIF
 
-      IF s_lCrypt
-         cData := hb_blowfishDecrypt( hb_blowfishKey( s_cSeed ), cData )
+         IF s_lCrypt
+            cData := hb_blowfishDecrypt( hb_blowfishKey( s_cSeed ), cData )
+         ENDIF
       ENDIF
 
       // JSON instead of hb_Deserialize — prevents object/codeblock injection (A1.18).
@@ -1068,19 +1117,31 @@ RETURN NIL
 
 STATIC FUNCTION _HixSessionFileWrite( cSid, hEntry )
 
-   LOCAL cData, cMac, cFinal, cFile, cTmp, oMtx, oErr
+   LOCAL cData, cMac, cFinal, cFile, cTmp, oMtx, oErr, cBlob
    LOCAL lOk := .F.
 
    // JSON serialization prevents codeblock/object injection on read (A1.18).
    cData := hb_jsonEncode( hEntry )
 
-   IF s_lCrypt
-      cData := hb_blowfishEncrypt( hb_blowfishKey( s_cSeed ), cData )
+   // M-04: si libcrypto está disponible usamos AES-256-GCM
+   // (confidencialidad + integridad en un solo paso). Fallback Blowfish+
+   // HMAC se mantiene para builds sin libcrypto resuelto.
+   IF s_lCrypt .AND. HIX_AeadAvailable()
+      cBlob := HIX_AeadSeal( HIX_AeadKeyFromSeed( s_cSeed ), cData )
+      IF HB_ISSTRING( cBlob ) .AND. ! Empty( cBlob )
+         cFinal := "A1|" + hb_base64Encode( cBlob )
+      ENDIF
    ENDIF
 
-   // Prepend HMAC-SHA256 for integrity (Encrypt-then-MAC) (A1.18).
-   cMac   := hb_HMAC_SHA256( cData, s_cSeed )
-   cFinal := hb_base64Encode( cMac + "|" + cData )
+   IF ! HB_ISSTRING( cFinal )
+      IF s_lCrypt
+         cData := hb_blowfishEncrypt( hb_blowfishKey( s_cSeed ), cData )
+      ENDIF
+
+      // Prepend HMAC-SHA256 for integrity (Encrypt-then-MAC) (A1.18).
+      cMac   := hb_HMAC_SHA256( cData, s_cSeed )
+      cFinal := hb_base64Encode( cMac + "|" + cData )
+   ENDIF
    cFile  := _HixSessionFilePath( cSid )
    // Tmp único por hilo + ms para evitar colisión entre escritores concurrentes
    cTmp   := cFile + ".tmp." + hb_NToS( hb_ThreadSelf() ) + "." + hb_NToS( Int( hb_MilliSeconds() ) )
@@ -1175,30 +1236,43 @@ STATIC FUNCTION _HixSessionFileGc()
             BREAK
          ENDIF
 
-         // [B1.S3] Validar HMAC ANTES de decidir borrar por exp.
+         // [B1.S3] Validar HMAC/AEAD ANTES de decidir borrar por exp.
          // Sin la validación un fichero con bytes basura que casualmente
          // parsee JSON podría escapar del GC (o falsos-borrados).
-         cData    := hb_base64Decode( cData )
-         nSep2    := At( "|", cData )
          hSess    := NIL
          lHmacOk  := .F.
 
-         IF nSep2 > 0
-            cMac     := Left(   cData, nSep2 - 1 )
-            cPayload := SubStr( cData, nSep2 + 1 )
-            lHmacOk  := HIX_TokenConstantEq( cMac, hb_HMAC_SHA256( cPayload, s_cSeed ) )
-
-            IF lHmacOk
-               IF s_lCrypt
-                  cPayload := hb_blowfishDecrypt( hb_blowfishKey( s_cSeed ), cPayload )
-               ENDIF
+         IF Left( cData, 3 ) == "A1|"
+            // M-04: formato AEAD — el tag GCM autentica el payload.
+            cPayload := HIX_AeadOpen( HIX_AeadKeyFromSeed( s_cSeed ), ;
+                                      hb_base64Decode( SubStr( cData, 4 ) ) )
+            IF HB_ISSTRING( cPayload ) .AND. ! Empty( cPayload )
+               lHmacOk  := .T.
                hSessChk := NIL
                hb_jsonDecode( cPayload, @hSessChk )
                hSess := hSessChk
             ENDIF
+         ELSE
+            cData := hb_base64Decode( cData )
+            nSep2 := At( "|", cData )
+
+            IF nSep2 > 0
+               cMac     := Left(   cData, nSep2 - 1 )
+               cPayload := SubStr( cData, nSep2 + 1 )
+               lHmacOk  := HIX_TokenConstantEq( cMac, hb_HMAC_SHA256( cPayload, s_cSeed ) )
+
+               IF lHmacOk
+                  IF s_lCrypt
+                     cPayload := hb_blowfishDecrypt( hb_blowfishKey( s_cSeed ), cPayload )
+                  ENDIF
+                  hSessChk := NIL
+                  hb_jsonDecode( cPayload, @hSessChk )
+                  hSess := hSessChk
+               ENDIF
+            ENDIF
          ENDIF
 
-         // Sin MAC válida → corrupto o manipulado → borrar (mismo criterio que Load).
+         // Sin MAC/AEAD válido → corrupto o manipulado → borrar.
          IF ! lHmacOk
             TRY ; HIX_SafeErase( cFile ) ; CATCH oErr ; END
             BREAK

@@ -10,8 +10,8 @@
                having to include anything.
   Usage      : cCode := HIX_CompilePreamble() + cUserCode
                nSkip := HIX_CompilePreambleLines()  // offset for line maps
-  Notes      : Moved from hix_prepro.prg in Fase 2 of plan
-               `.claude/plans/2026-10-12_1102 compile_view_migration.md`.
+  Notes      : Moved from hix_prepro.prg in Fase 2 of the compile
+               view migration plan.
                Core of the compile subsystem — the view engine has
                its own, separate _HixViewPrgPreamble (do not merge).
                If you add or remove lines in HIX_CompilePreamble(),

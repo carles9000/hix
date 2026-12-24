@@ -7,7 +7,10 @@
 		<a class="navbar-brand me-auto" href="main">HIX App</a>
 
 		<div class="d-flex">
-			<a href="/logout" class="btn btn-outline-light btn-sm">Logout</a>
+			<form method="POST" action="/logout" class="m-0">
+				@csrf
+				<button type="submit" class="btn btn-outline-light btn-sm">Logout</button>
+			</form>
 		</div>
 	</div>
 </nav>

@@ -212,7 +212,7 @@ quella inline se non ne hai una).
 ### Da un middleware
 
 ```clipper
-FUNCTION HixMwApiKey( oCtx )
+FUNCTION AppMwApiKey( oCtx )
    IF Empty( oCtx:oReq:Header( "X-Api-Key", "" ) )
       oCtx:lHandled := .T.
       HIX_HttpError( oCtx:oReq, 401, "API key obbligatoria" )

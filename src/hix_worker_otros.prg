@@ -12,16 +12,61 @@
 
 #INCLUDE "hix_logger.ch"
 
+// [2a pasada A-10] Contadores DoS SSE/long-poll. Mismo patron
+// que WS (B6): un mutex, total global + hash { cIP => nActivas }.
+STATIC s_nRestActive  := 0
+STATIC s_hRestPerIp   := NIL
+STATIC s_oRestConnMtx := NIL
+
+
+STATIC PROCEDURE _RestLimitsInit()
+   IF s_oRestConnMtx == NIL
+      s_oRestConnMtx := hb_mutexCreate()
+      s_hRestPerIp   := { => }
+   ENDIF
+RETURN
+
+
 FUNCTION HIX_WorkerRest( aJob )
 
    LOCAL oIO   := aJob[ 1 ]
    LOCAL cIP   := aJob[ 2 ]
    LOCAL cTipo := aJob[ 3 ]
    LOCAL oReq
+   LOCAL hCfg, nMaxTotal, nMaxPerIp
+   LOCAL lProxied, nReservePerIp, cReleaseIP, cRealIP
 
    HIX_Metric( HIXM_ACTIVE_OTROS )
 
-   oReq := THixRequest():New( oIO, cIP, HIX_IsProxied() )
+   _RestLimitsInit()
+   hCfg      := HIX_GetConfig( "pool_rest" )
+   nMaxTotal := iif( HB_ISHASH( hCfg ), hb_HGetDef( hCfg, "max_connections", 0 ), 0 )
+   nMaxPerIp := iif( HB_ISHASH( hCfg ), hb_HGetDef( hCfg, "max_per_ip",      0 ), 0 )
+
+   // [Instinct I-02] Detrás de un proxy, el socket IP es la IP del proxy
+   // (todos los visitantes comparten). Reservar per-IP con esa IP
+   // convierte max_per_ip en un cap total desde el proxy. Diferimos
+   // el cap per-IP hasta después de resolver XFF en Read().
+   lProxied      := HIX_IsProxied()
+   nReservePerIp := iif( lProxied, 0, nMaxPerIp )
+   cReleaseIP    := cIP   // IP que usaremos para Release al final
+
+   // [2a pasada A-10] Reserva atomica antes de abrir el stream.
+   // Rechaza con 503 limpio sin ocupar slot cuando se supera el cap
+   // total o per-IP (mismo patron que WS/B6).
+   IF ! HIX_RestConnReserve( cIP, nMaxTotal, nReservePerIp )
+      lw( "REST: connection limit reached — reject " + cIP + ;
+          " (total=" + hb_NToS( HIX_RestConnActive() ) + ;
+          "/" + hb_NToS( nMaxTotal ) + ;
+          " perip=" + hb_NToS( HIX_RestConnActiveForIp( cIP ) ) + ;
+          "/" + hb_NToS( nMaxPerIp ) + ")" )
+      HIX_ResponseRaw( oIO, hb_jsonEncode( { "error" => "stream capacity exceeded" } ), "json", 503, .F. )
+      oIO:Close()
+      HIX_MetricDec( HIXM_ACTIVE_OTROS )
+      RETURN NIL
+   ENDIF
+
+   oReq := THixRequest():New( oIO, cIP, lProxied )
 
    IF ! oReq:Read()
 
@@ -33,8 +78,30 @@ FUNCTION HIX_WorkerRest( aJob )
 
       oIO:Close()
       HIX_MetricDec( HIXM_ACTIVE_OTROS )
+      HIX_RestConnRelease( cReleaseIP )
       RETURN NIL
 
+   ENDIF
+
+   // [Instinct v2.7.5 encargo #1] Tras Read(), la identidad del visitante
+   // resuelta por trusted_proxies es `oReq:RealIP()`. `oReq:cIP` se setea
+   // en THixRequest:New y NO se reescribe en Read — es siempre la IP TCP.
+   // El fix anterior (v2.7.4 I-02) usaba `oReq:cIP != cIP`, siempre falso,
+   // por lo que el upgrade per-IP nunca se ejecutaba tras proxy.
+   IF lProxied .AND. nMaxPerIp > 0
+      cRealIP := oReq:RealIP()
+      IF ! HIX_RestConnUpgradePerIp( cRealIP, nMaxPerIp )
+         lw( "REST: per-IP cap exceeded for real-IP " + cRealIP + ;
+             " (socket=" + cIP + ;
+             " perip=" + hb_NToS( HIX_RestConnActiveForIp( cRealIP ) ) + ;
+             "/" + hb_NToS( nMaxPerIp ) + ")" )
+         HIX_ResponseRaw( oIO, hb_jsonEncode( { "error" => "stream capacity exceeded" } ), "json", 503, .F. )
+         oIO:Close()
+         HIX_MetricDec( HIXM_ACTIVE_OTROS )
+         HIX_RestConnRelease( cReleaseIP )
+         RETURN NIL
+      ENDIF
+      cReleaseIP := cRealIP
    ENDIF
 
    DO CASE
@@ -50,7 +117,126 @@ FUNCTION HIX_WorkerRest( aJob )
 
    oIO:Close()
    HIX_MetricDec( HIXM_ACTIVE_OTROS )
+   HIX_RestConnRelease( cReleaseIP )
 
+RETURN NIL
+
+
+// ============================================================
+// [2a pasada A-10] API publica de reserva/release — misma
+// forma que HIX_WsConnReserve/Release para que el patron sea
+// trivial de reusar fuera del worker (p.ej. tests).
+// nMaxTotal / nMaxPerIp: 0 = sin limite.
+// ============================================================
+FUNCTION HIX_RestConnReserve( cIP, nMaxTotal, nMaxPerIp )
+
+   LOCAL lOk := .F.
+   LOCAL nIp
+
+   _RestLimitsInit()
+   hb_mutexLock( s_oRestConnMtx )
+
+   nIp := iif( hb_HHasKey( s_hRestPerIp, cIP ), s_hRestPerIp[ cIP ], 0 )
+
+   IF ( nMaxTotal <= 0 .OR. s_nRestActive < nMaxTotal ) .AND. ;
+      ( nMaxPerIp <= 0 .OR. nIp < nMaxPerIp )
+
+      s_nRestActive += 1
+      // [Instinct v2.7.5 encargo #1] Solo contabilizar per-IP cuando
+      // el caller realmente lo está limitando. En mode proxied, el
+      // worker llama con nMaxPerIp=0 y luego hace UpgradePerIp sobre
+      // la real-IP: si bumpeáramos aquí la IP del socket (= proxy),
+      // ese contador nunca se decrementaría (Release usa cRealIP tras
+      // upgrade) y cada request proxied filtraría +1 sobre el proxy.
+      IF nMaxPerIp > 0
+         s_hRestPerIp[ cIP ] := nIp + 1
+      ENDIF
+      lOk := .T.
+
+   ENDIF
+
+   hb_mutexUnlock( s_oRestConnMtx )
+
+RETURN lOk
+
+
+// [Instinct I-02] Promueve el per-IP a la real-IP tras parse de XFF.
+// Devuelve .F. si cRealIP ya alcanzó nMaxPerIp — el caller debe
+// hacer Release del slot total + 503. Si cabe, incrementa per-IP
+// atómicamente (no toca contador total ni per-IP del socket, que
+// se reservó con per-IP=0 en proxied mode).
+FUNCTION HIX_RestConnUpgradePerIp( cRealIP, nMaxPerIp )
+
+   LOCAL lOk := .F.
+   LOCAL nIp
+
+   _RestLimitsInit()
+   hb_mutexLock( s_oRestConnMtx )
+
+   nIp := iif( hb_HHasKey( s_hRestPerIp, cRealIP ), s_hRestPerIp[ cRealIP ], 0 )
+
+   IF nMaxPerIp <= 0 .OR. nIp < nMaxPerIp
+      s_hRestPerIp[ cRealIP ] := nIp + 1
+      lOk := .T.
+   ENDIF
+
+   hb_mutexUnlock( s_oRestConnMtx )
+
+RETURN lOk
+
+
+FUNCTION HIX_RestConnRelease( cIP )
+
+   LOCAL nIp
+
+   _RestLimitsInit()
+   hb_mutexLock( s_oRestConnMtx )
+
+   IF s_nRestActive > 0
+      s_nRestActive -= 1
+   ENDIF
+
+   IF hb_HHasKey( s_hRestPerIp, cIP )
+      nIp := s_hRestPerIp[ cIP ] - 1
+      IF nIp <= 0
+         hb_HDel( s_hRestPerIp, cIP )
+      ELSE
+         s_hRestPerIp[ cIP ] := nIp
+      ENDIF
+   ENDIF
+
+   hb_mutexUnlock( s_oRestConnMtx )
+
+RETURN NIL
+
+
+FUNCTION HIX_RestConnActive()
+   LOCAL n
+   _RestLimitsInit()
+   hb_mutexLock( s_oRestConnMtx )
+   n := s_nRestActive
+   hb_mutexUnlock( s_oRestConnMtx )
+RETURN n
+
+
+FUNCTION HIX_RestConnActiveForIp( cIP )
+   LOCAL n
+   _RestLimitsInit()
+   hb_mutexLock( s_oRestConnMtx )
+   n := iif( hb_HHasKey( s_hRestPerIp, cIP ), s_hRestPerIp[ cIP ], 0 )
+   hb_mutexUnlock( s_oRestConnMtx )
+RETURN n
+
+
+// Helper para tests: resetea el contador global y el hash. No se
+// expone como API publica — solo uso de tests que necesitan un
+// estado limpio tras ejercitar el limite.
+FUNCTION HIX_RestConnResetForTest()
+   _RestLimitsInit()
+   hb_mutexLock( s_oRestConnMtx )
+   s_nRestActive := 0
+   s_hRestPerIp  := { => }
+   hb_mutexUnlock( s_oRestConnMtx )
 RETURN NIL
 
 // ============================================================

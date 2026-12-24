@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_audit_e2.prg
   Author.....: Charly 9000
   Created....: 2026-11-29
@@ -53,9 +53,10 @@ RETURN
 
 
 STATIC PROCEDURE _E2_NoCallback( hCtx )
+   // [A-10] fail-closed: sin callback registrado se rechaza.
    HIX_SseChannelAuthSet( NIL )
-   HixTU_Check( hCtx, HIX_SseChannelAuthCheck( NIL, "any" ), ;
-      "E2: sin callback -> abierto (backward compat)", .T., .F. )
+   HixTU_Check( hCtx, ! HIX_SseChannelAuthCheck( NIL, "any" ), ;
+      "E2: sin callback -> denegado (A-10 fail-closed)", .T., .F. )
 RETURN
 
 STATIC PROCEDURE _E2_Allow( hCtx )
@@ -79,8 +80,9 @@ STATIC PROCEDURE _E2_PerChannel( hCtx )
 RETURN
 
 STATIC PROCEDURE _E2_Unset( hCtx )
+   // [A-10] reset a NIL vuelve al estado fail-closed por defecto.
    HIX_SseChannelAuthSet( {|oReq, cCh| .F. } )
    HIX_SseChannelAuthSet( NIL )
-   HixTU_Check( hCtx, HIX_SseChannelAuthCheck( NIL, "any" ), ;
-      "E2: reset a NIL -> abierto de nuevo", .T., .F. )
+   HixTU_Check( hCtx, ! HIX_SseChannelAuthCheck( NIL, "any" ), ;
+      "E2: reset a NIL -> fail-closed por defecto", .T., .F. )
 RETURN

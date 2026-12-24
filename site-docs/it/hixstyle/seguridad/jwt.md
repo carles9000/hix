@@ -37,9 +37,14 @@ eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9   {"typ":"JWT","alg":"HS256"}
 
 ```clipper
 HIX_MwJwtSetup( ;
-   "chiave_segreta_lunga_e_random",  ;   // cKey - segreto HMAC
-   3600 )                             // nExpSecs - TTL del token (1h)
+   "chiave_segreta_lunga_e_random",  ;   // cKey      - segreto HMAC-SHA256
+   3600,                             ;   // nExpSecs  - TTL di default (secondi; default 3600)
+   "",                               ;   // cAud      - claim "aud" atteso (default "" = non validare)
+   0,                                ;   // nLeeway   - tolleranza orologio in secondi (default 0)
+   86400 )                               // nMaxExp   - scadenza massima assoluta in secondi (default 86400 = 24h)
 ```
+
+Gli ultimi tre parametri sono opzionali — ometterli usa i default indicati sopra.
 
 Chiamalo **prima** di `oSrv:Start()`. Se non lo configuri, HIX usa
 `hix-secret-key` di default (⚠️ **insicuro**).

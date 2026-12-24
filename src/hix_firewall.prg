@@ -37,9 +37,15 @@ FUNCTION HIX_FirewallSetup( cFilter, cMode )
    hb_default( @cMode, "blacklist" )
    cMode := Lower( cMode )
 
-   slActive  := .F.
-   slLastOk  := .T.
-   scLastErr := ""
+   // [Instinct v2.7.5 encargo #3] Copy-on-write: validar antes de tocar
+   // los STATIC. Si la nueva política se rechaza (mode inválido o parse
+   // fallido), el estado activo (saFilter/scMode/slActive) queda intacto
+   // → el firewall sigue filtrando con la política anterior. Antes se
+   // borraba `slActive := .F.` al inicio y un reload rechazado dejaba
+   // el server abierto hasta reiniciar.
+   //
+   // slLastOk/scLastErr se escriben siempre (son getters de diagnóstico,
+   // no gobiernan el filtrado activo).
 
    // [Instinct 2.6.4 #2] Unknown mode is a configuration bug — reject
    // instead of silently coercing to "blacklist". The operator declared
@@ -48,29 +54,39 @@ FUNCTION HIX_FirewallSetup( cFilter, cMode )
 
       slLastOk  := .F.
       scLastErr := "unknown mode '" + cMode + "'"
-      lw( "firewall setup: " + scLastErr + " — firewall NOT active" )
+      lw( "firewall setup: " + scLastErr + " — previous policy retained" )
       RETURN .F.
 
    ENDIF
 
    IF Empty( cFilter )
 
+      // "Sin filtro" es una política válida y explícita: desactivar.
+      // Solo en este caso tocamos el estado activo, porque el operador
+      // lo pide explícitamente.
+      saFilter  := NIL
+      slActive  := .F.
+      scMode    := cMode
+      slLastOk  := .T.
+      scLastErr := ""
       RETURN .T.
 
    ENDIF
 
    IF HIX_ParseFirewallFilter( cFilter, @aOut, .T. )
 
-      saFilter := aOut
-      scMode   := cMode
-      slActive := .T.
+      saFilter  := aOut
+      scMode    := cMode
+      slActive  := .T.
+      slLastOk  := .T.
+      scLastErr := ""
       RETURN .T.
 
    ENDIF
 
    slLastOk  := .F.
    scLastErr := "invalid filter '" + cFilter + "'"
-   lw( "firewall setup: " + scLastErr + " — firewall NOT active" )
+   lw( "firewall setup: " + scLastErr + " — previous policy retained" )
 
 RETURN .F.
 

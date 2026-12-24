@@ -34,15 +34,14 @@ Full documentation is available at: https://carles9000.github.io/hix/
 
 ## ✔️ Last Version
 
-**HIX v2.6 - Audited Edition**
+**HIX v2.8**
 
 Ready to use: MySQL · PostgreSQL · SQLite3
-
 
 ### Test suites
 
 #### HIX
-- unit:    **3263/3263**
+- unit:    **3553/3553**
 - compile: **49/49**
 
 #### WDO

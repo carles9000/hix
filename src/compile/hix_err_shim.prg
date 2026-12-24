@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_err_shim.prg
   Author.....: Charly 9000
   Created....: 2026-10-13
@@ -16,8 +16,7 @@
                The whole hash is attached as oError:cargo so
                HIX_ErrorSysDev can read line / lineCode / aStack
                directly without going through the error class.
-               Fase 1 of plan `.claude/plans/2026-10-12_1102
-               compile_view_migration.md`.
+               Fase 1 of implementation plan.
  -----------------------------------------------------------*/
 
 #include "hix_const.ch"

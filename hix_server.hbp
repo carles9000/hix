@@ -49,6 +49,7 @@ src/hix_firewall.prg
 src/hix_proxy.prg
 src/hix_response.prg
 src/hix_password.prg
+src/hix_aead.prg
 src/hix_rand.prg
 
 # Pools & Workers
@@ -68,6 +69,9 @@ src/mw/hix_mw_reqlog.prg
 src/mw/hix_mw_maintenance.prg
 src/mw/hix_mw_bodylimit.prg
 src/mw/hix_mw_methodfilter.prg
+src/mw/hix_mw_basicauth.prg
+src/mw/hix_mw_httpsredirect.prg
+src/mw/hix_mw_ctguard.prg
 src/mw/hix_mw_anomaly.prg
 src/mw/hix_mw_auth.prg
 src/mw/hix_mw_session_auth.prg

@@ -76,6 +76,13 @@ FUNCTION HIX_TestRouter_Run()
    LOCAL hSnap
    // Snapshot/restore para que el test sea idempotente: sin esto la segunda
    // ejecución falla porque HIX_RouteAdd("t1.basic",...) ya existe → .F.
+   //
+   // [Claudia v2.7.6 E-04] HIX_RoutesLoad() inicializa el mutex del router
+   // (src/hix_router.prg:77-87) y es idempotente. Sin esta llamada, cuando
+   // el grupo se ejecuta aislado (Linux), HIX_RoutesSnapshot → hb_mutexLock
+   // recibe NIL y lanza "Argument error". La passada conjunta lo enmascaraba
+   // porque otro grupo previo ya inicializaba el router.
+   HIX_RoutesLoad()
    hSnap := HIX_RoutesSnapshot()
    HIX_MetricsInit()
    HIX_ZombieInit()

@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_views.prg
   Author.....: Charly 9000
   Created....: 2026-06-06
@@ -77,11 +77,11 @@ STATIC PROCEDURE _ViewsTemplate( hCtx )
       oView := _MakeViewer()
       oView:SetPrg( "/views/test/simple.view.html" )
       _TLog( "SetPrg done, cFile=" + oView:cFile )
-      cHtml := oView:Render( "Claude", "red" )
+      cHtml := oView:Render( "Charly", "red" )
       _TLog( "Render result type=" + ValType( cHtml ) + " content=" + hb_defaultValue( cHtml, "(nil)" ) )
       HixTU_Check( hCtx, ValType( cHtml ) == "C",  "Views: Template -> tipo C",              "C",      ValType( cHtml ) )
       HixTU_Check( hCtx, ! Empty( cHtml ),         "Views: Template -> contenido no vacio",  "!empty", iif( Empty( cHtml ), "empty", "ok" ) )
-      HixTU_Check( hCtx, "Claude" $ cHtml,         "Views: Template -> cName=Claude",        "Claude", iif( "Claude" $ cHtml, "ok", cHtml ) )
+      HixTU_Check( hCtx, "Charly" $ cHtml,         "Views: Template -> cName=Charly",        "Charly", iif( "Charly" $ cHtml, "ok", cHtml ) )
       HixTU_Check( hCtx, "red"    $ cHtml,         "Views: Template -> cColor=red",          "red",    iif( "red"    $ cHtml, "ok", cHtml ) )
    CATCH oError
       _TLog( "Template error: " + oError:description )

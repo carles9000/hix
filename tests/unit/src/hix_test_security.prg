@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_security.prg
   Author.....: Charly 9000
   Created....: 2026-07-16
@@ -20,8 +20,13 @@
 
 STATIC s_oSrvSec    := NIL
 STATIC s_hCfgBackup := NIL
-STATIC s_cApiKey    := "test-api-key-secret"
-STATIC s_cJwtKey    := "test-jwt-key-secret"
+// [2a pasada A-02] Claves ≥ 32 chars: en app.env="prod" (que
+// este test fija) HIX_KeyUsable exige esa longitud mínima tras el
+// endurecimiento de la segunda pasada. Con la clave jwt corta
+// anterior, HIX_ServerCheckRequiredKeys fallaba y Start() refusaba
+// el bind — la suite entera quedaba saltada.
+STATIC s_cApiKey    := "test-api-key-secret-32chars-ok-1234"
+STATIC s_cJwtKey    := "test-jwt-key-secret-32chars-ok-5678"
 STATIC s_bMfReadOnly := NIL
 
 STATIC PROCEDURE _TLog( cMsg )
@@ -102,7 +107,9 @@ STATIC PROCEDURE _SecBootServer( hCtx )
       "pool_rest" => hb_HClone( hCfg[ "pool_rest" ] ), ;
       "monitor"   => hb_HClone( hCfg[ "monitor"   ] ), ;
       "app"       => hb_HClone( hCfg[ "app"       ] ), ;
-      "firewall"  => hb_HClone( hCfg[ "firewall"  ] )  ;
+      "firewall"  => hb_HClone( hCfg[ "firewall"  ] ), ;
+      "admin"     => iif( hb_HHasKey( hCfg, "admin" ), ;
+                          hb_HClone( hCfg[ "admin" ] ), NIL ) ;
    }
 
    hCfg[ "server"    ][ "host" ]             := "127.0.0.1"
@@ -135,6 +142,21 @@ STATIC PROCEDURE _SecBootServer( hCtx )
    hCfg[ "firewall"  ][ "filter" ]           := ""
    hCfg[ "app"       ][ "env" ]              := "prod"       // C6.1 — ejercita HIX_ErrorSysProd
 
+   // [2a pasada C-01] En prod, un admin medio configurado (user/secret
+   // sin passhash/password) hace que Start() rechace el bind. El main hix.json
+   // puede tenerlo en ese estado de un desarrollo previo — y en la suite
+   // completa un test previo puede dejar la sección admin en memoria con
+   // enabled=.T. sin credenciales completas. Forzamos admin off *y* vacío
+   // para la suite de pentest, que no testea el panel admin.
+   IF ! hb_HHasKey( hCfg, "admin" )
+      hCfg[ "admin" ] := { => }
+   ENDIF
+   hCfg[ "admin" ][ "enabled" ]  := .F.
+   hCfg[ "admin" ][ "user" ]     := ""
+   hCfg[ "admin" ][ "secret" ]   := ""
+   hCfg[ "admin" ][ "passhash" ] := ""
+   hCfg[ "admin" ][ "password" ] := ""
+
    // Setup middlewares antes del arranque
    HIX_MwSecHeadersSetup( "default-src 'self'" )
    HIX_MwBodyLimitSetup( 1024 )                                  // 1 KB para el test C5.1
@@ -142,6 +164,13 @@ STATIC PROCEDURE _SecBootServer( hCtx )
    HIX_MwApiKeySetup( { s_cApiKey } )
    HIX_MwMethodFilterSetup( { "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS" } )
    HIX_KeySet( "jwt", s_cJwtKey )
+   // [2a pasada A-02] En suite completa, tests previos pueden haber
+   // llamado HIX_MwSessionSetup / HIX_MwCsrfSetup con claves cortas. En
+   // prod + ≥32 chars eso haría fallar HIX_ServerCheckRequiredKeys y
+   // Start() refusaría el bind. Nos aseguramos de que session+csrf tengan
+   // material válido antes de llamar a Start().
+   HIX_KeySet( "session", "test-session-key-secret-32chars-ok-aaaa" )
+   HIX_KeySet( "csrf",    "test-csrf-key-secret-32chars-ok-bbbbb" )
 
    TRY
       oSrv := THixServer():New()
@@ -248,7 +277,14 @@ STATIC PROCEDURE _SecRestoreConfig()
    IF s_hCfgBackup != NIL
       hCfg := HIX_GetConfig()
       FOR EACH cKey IN hb_HKeys( s_hCfgBackup )
-         hCfg[ cKey ] := hb_HClone( s_hCfgBackup[ cKey ] )
+         IF s_hCfgBackup[ cKey ] == NIL
+            // Sección no existía originalmente — eliminarla si la añadimos
+            IF hb_HHasKey( hCfg, cKey )
+               hb_HDel( hCfg, cKey )
+            ENDIF
+         ELSE
+            hCfg[ cKey ] := hb_HClone( s_hCfgBackup[ cKey ] )
+         ENDIF
       NEXT
       s_hCfgBackup := NIL
    ENDIF

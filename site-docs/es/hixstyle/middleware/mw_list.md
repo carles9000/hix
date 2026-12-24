@@ -112,7 +112,7 @@ Todos los middleware pre-fabricados por HIX estan en la carpeta `/src/mw`
 |---|---|
 | **Descripción** | Base de cualquier flujo web con estado. Necesario antes de `MwAuth`, `MwIsAuth`, `MwRequireAuth` y `MwCsrf`. |
 | **Función** | Carga la sesión desde la cookie `HIXSID` (configurable), la persiste según backend, expone los datos en `oCtx:hData["session"]` y el SID en `oCtx:hData["_sid"]`. |
-| **Setup** | `HIX_MwSessionSetup( cName, nTtl, nGcEvery, cStorage, cPath, cPrefix, lCrypt, cSeed, nLifeDays )` |
+| **Setup** | `HIX_MwSessionSetup( cName, nTtl, nGcEvery, cStorage, cPath, cPrefix, lCrypt, cSeed, nGcDays, nMaxLife, nGcIntervalS )` |
 | **Backends** | `"memory"` (volátil, default) o `"file"` (persistente en disco) |
 | **Apache LB** | `HIX_MwSessionSetRoute( "i1" )` añade sufijo al SID para `stickysession=HIXSID`. |
 | **Web** | Esencial para cualquier flujo con login + cookie |
@@ -254,13 +254,107 @@ Todos los middleware pre-fabricados por HIX estan en la carpeta `/src/mw`
 
 ---
 
+## Grupos pre-construidos (MW_WEB_*)
+
+HIX incluye cuatro grupos de middleware listos para las rutas web más comunes.
+Cada grupo encadena la combinación de MWs exacta según el caso de uso y se
+llama por nombre en la declaración de ruta igual que cualquier otro middleware.
+
+```clipper
+oSrv:AddRouteGet( "dash", "/dashboard", "controllers/dash.prg", "MW_WEB_AUTH" )
+```
+
+```json
+{ "name": "dashboard", "url": "/dashboard",
+  "action": "controllers/dash.prg", "middleware": "MW_WEB_AUTH" }
+```
+
+---
+
+### `MW_WEB_SESSION`
+
+**Pipeline:** `Maintenance → SecHeaders → BodyLimit → Session → CSRF → Auth`
+
+Para rutas **públicas** que necesitan sesión: login, registro, recuperación de
+contraseña. El middleware `Auth` gestiona `POST /login` y `GET /logout`.
+
+**⚠️ No requiere usuario logado.** Si la ruta necesita autenticación, usa
+`MW_WEB_AUTH` en su lugar.
+
+| | |
+|---|---|
+| **CSRF** | ✅ Incluido (`HIX_MwCsrf`) |
+| **RequireAuth** | ❌ No — el usuario puede no estar logado |
+| **Rol exigido** | ❌ No |
+
+---
+
+### `MW_WEB_AUTH`
+
+**Pipeline:** `Maintenance → SecHeaders → BodyLimit → Session → RequireAuth[/login]`
+
+Para rutas **protegidas** donde el usuario debe estar logado. Si no hay sesión
+activa, redirige a `/login` sin responder la petición original.
+
+**⚠️ No incluye CSRF.** Si el handler acepta formularios `POST`, añadir
+`HIX_MwCsrfCheck` a la cadena o usar `MW_WEB_EDIT`:
+
+```clipper
+// Opción A: añadir HIX_MwCsrfCheck junto a MW_WEB_AUTH
+oSrv:AddRoutePost( "settings", "/settings", bAction, "MW_WEB_AUTH,HIX_MwCsrfCheck" )
+
+// Opción B: usar MW_WEB_EDIT si el usuario debe tener rol "editor"
+oSrv:AddRoutePost( "content", "/content/edit", bAction, "MW_WEB_EDIT" )
+```
+
+| | |
+|---|---|
+| **CSRF** | ❌ No incluido — añadir manualmente si se necesita |
+| **RequireAuth** | ✅ Redirige a `/login` si no hay sesión |
+| **Rol exigido** | ❌ No |
+
+---
+
+### `MW_WEB_ADMIN`
+
+**Pipeline:** `Maintenance → SecHeaders → BodyLimit → Session → CSRF → RequireAuth[/login] → RequireRole("admin")[/403]`
+
+Para el **panel de administración**. Exige sesión activa, CSRF en formularios
+y que el usuario tenga el rol `"admin"`.
+
+| | |
+|---|---|
+| **CSRF** | ✅ Incluido |
+| **RequireAuth** | ✅ Redirige a `/login` si no hay sesión |
+| **Rol exigido** | ✅ `"admin"` — 403 si el usuario no tiene el rol |
+
+---
+
+### `MW_WEB_EDIT`
+
+**Pipeline:** `Maintenance → SecHeaders → BodyLimit → Session → CSRF → RequireAuth[/login] → RequireRole("editor")[/403]`
+
+Variante de `MW_WEB_ADMIN` para **editores de contenido**. Idéntico al admin
+salvo que exige el rol `"editor"` en lugar de `"admin"`.
+
+| | |
+|---|---|
+| **CSRF** | ✅ Incluido |
+| **RequireAuth** | ✅ Redirige a `/login` si no hay sesión |
+| **Rol exigido** | ✅ `"editor"` — 403 si el usuario no tiene el rol |
+
+---
+
 ## Resumen rápido por escenario
 
 | Escenario | Stack típico |
 |---|---|
 | **Web pública estática** | `HIX_MwReqLog`, `HIX_MwSecHeaders`, `HIX_MwBodyLimit` |
-| **Web con login + sesión** | + `HIX_MwSession`, `HIX_MwCsrf`, `HIX_MwAuth`, `HIX_MwRequireAuth` (o `HIX_MwIsAuth`) |
-| **Web con roles** | + `HIX_MwHasRole` (declarar `cScope` en la ruta) |
+| **Login / registro (público)** | `MW_WEB_SESSION` — incluye CSRF y gestión de login/logout |
+| **Rutas protegidas (solo lectura)** | `MW_WEB_AUTH` — sesión requerida, sin CSRF |
+| **Rutas protegidas con formulario POST** | `MW_WEB_AUTH,HIX_MwCsrfCheck` — añadir CSRF manualmente |
+| **Panel de administración** | `MW_WEB_ADMIN` — sesión + CSRF + rol `"admin"` |
+| **Gestión de contenido** | `MW_WEB_EDIT` — sesión + CSRF + rol `"editor"` |
 | **API pública** | `HIX_MwReqLog`, `HIX_MwSecHeaders`, `HIX_MwCors`, `HIX_MwRateLimit`, `HIX_MwBodyLimit` |
 | **API autenticada (JWT)** | + `HIX_MwJwt`, `HIX_MwRequireAuth`, `HIX_MwJwtScope` |
 | **API M2M / partners** | + `HIX_MwApiKey`, `HIX_MwRequireAuth` |

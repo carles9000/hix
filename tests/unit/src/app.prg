@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: app.prg
   Author.....: Charly 9000
   Created....: 2026-06-03
@@ -34,6 +34,13 @@ FUNCTION Main( ... )
    LOCAL oServer
    LOCAL cSep
    LOCAL cArg := iif( PCount() > 0, hb_PValue( 1 ), "" )
+
+   // ErrorBlock no-interactivo para el runner. El default
+   // de Harbour llama Alert() ante errores RDD/DBCMD y bloquea esperando
+   // teclado — bajo CI (stdin cerrado) pasa, pero con stdin abierto deja
+   // la suite colgada (reproducido en A0209 "Alias already in use").
+   // Con Break(e) el error sube a los TRY/CATCH de _RunCli/_RunWebTest.
+   ErrorBlock( {|oErr| Break( oErr ) } )
 
    s_mtxRun    := hb_mutexCreate()
    s_mtxAct    := hb_mutexCreate()
@@ -88,7 +95,7 @@ FUNCTION Main( ... )
    oServer:AddRouteGet( "api_activity", "/api/activity", {|| RouteApiActivity() } )
    oServer:AddRoutePost( "api_tracedump", "/api/tracedump", {|| RouteApiTraceDump() } )
    oServer:AddRouteGet( "api_info",    "/api/info",     {|| RouteApiInfo()    } )
-   // Verificación asistida por Claude — ejecuta un solo test y devuelve el hCtx.
+   // Verificacion asistida — ejecuta un solo test y devuelve el hCtx.
    oServer:AddRouteGet( "api_test_one", "/api/test/one",   {|| RouteApiTestOne()   } )
    oServer:AddRouteGet( "api_test_audit", "/api/test/audit/:id", {|| RouteApiTestAudit() } )
 
@@ -463,7 +470,7 @@ RETURN NIL
 // -------------------------------------------------------
 // GET /api/test/one?name=<TestName>
 // Ejecuta un único test síncrono y devuelve el hCtx en JSON.
-// Uso: para verificación asistida por Claude via curl.
+// Uso: para Verificacion asistida via curl.
 // -------------------------------------------------------
 FUNCTION RouteApiTestOne()
 
@@ -783,7 +790,7 @@ STATIC PROCEDURE _TLog( cMsg )
 RETURN
 
 // POST /api/tracedump — el navegador vuelca su console.log aqui.
-// Sirve para que Claude pueda leer las trazas del cliente sin depender
+// Sirve para leer las trazas del cliente sin depender
 // del DevTools que va rodando en pantalla.
 FUNCTION RouteApiTraceDump()
 
@@ -1294,6 +1301,26 @@ RETURN { ;
       { "D16 dup headers reject+combine",    {|| HIX_TestAuditD16_Run()     } }, ;
       { "D17 drain body any method CL>0",    {|| HIX_TestAuditD17_Run()     } }, ;
       { "I   config http sincera (2.7.0)",   {|| HIX_TestAuditI_Run()       } }, ;
+      { "C01 admin creds round-trip",   {|| HIX_TestC01_Run()      } }, ;
+      { "A01 app.env default dev",      {|| HIX_TestA01_Run()      } }, ;
+      { "A02 weak/published keys",      {|| HIX_TestA02_Run()      } }, ;
+      { "A05 corrupt config overwrite", {|| HIX_TestA05_Run()      } }, ;
+      { "A06 fail-open required keys",  {|| HIX_TestA06_Run()      } }, ;
+      { "A07 /hix-slow DoS amplifier",  {|| HIX_TestA07_Run()      } }, ;
+      { "A08 keep-alive kill switch",   {|| HIX_TestA08_Run()      } }, ;
+      { "A10 SSE/longpoll public",      {|| HIX_TestA10_Run()      } }, ;
+      { "M01 placebo keys host_prefix", {|| HIX_TestM01_Run()      } }, ;
+      { "M02 pool_http clamps",         {|| HIX_TestM02_Run()      } }, ;
+      { "M03 prod default hardening",   {|| HIX_TestM03_Run()      } }, ;
+      { "M04 aead aes-256-gcm",         {|| HIX_TestM04_Run()      } }, ;
+      { "M10 ws origin cswsh",          {|| HIX_TestM10_Run()      } }, ;
+      { "M11 dispatcher blacklist",     {|| HIX_TestM11_Run()      } }, ;
+      { "M13 cookie secure real scheme",{|| HIX_TestM13_Run()      } }, ;
+      { "M14 wdo tls default",          {|| HIX_TestM14_Run()      } }, ;
+      { "A09 fail-closed CSPRNG",       {|| HIX_TestA09_Run()      } }, ;
+      { "MW/BasicAuth http basic 401/200",   {|| HIX_TestMwBasicAuth_Run()  } }, ;
+      { "MW/HttpsRedirect 301 to https",     {|| HIX_TestMwHttpsRedirect_Run() } }, ;
+      { "MW/CtGuard 415 unsupported media",  {|| HIX_TestMwCtGuard_Run()    } }, ;
       { "D18 echo buffer mutex race",        {|| HIX_TestAuditD18_Run()     } }, ;
       { "D20 pool/server lifecycle idempot", {|| HIX_TestAuditD20_Run()     } }, ;
       { "E01 admin mutate same-origin",      {|| HIX_TestAuditE1_Run()      } }, ;
@@ -1325,6 +1352,7 @@ RETURN { ;
       { "F04 safefs blacklist + loader",     {|| HIX_TestAuditF4_Run()      } }, ;
       { "F11 validate expr hb_macroBlock",   {|| HIX_TestAuditF11_Run()     } }, ;
       { "F08 view cache lru eviction",       {|| HIX_TestAuditF8_Run()      } }, ;
-      { "F09 gzip max bytes bypass",         {|| HIX_TestAuditF9_Run()      } }  ;
+      { "F09 gzip max bytes bypass",         {|| HIX_TestAuditF9_Run()      } }, ;
+      { "Instinct/I01-I06 v2.7.4 review",    {|| HIX_TestInstinct_Run()     } }  ;
       } }  ;
       }

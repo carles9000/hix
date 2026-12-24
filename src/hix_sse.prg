@@ -38,7 +38,8 @@ RETURN NIL
 
 FUNCTION HIX_SseChannelAuthCheck( oReq, cChannel )
    IF s_bSseChannelAuth == NIL
-      RETURN .T.
+      lw( "SSE: no channel auth callback — denying " + hb_CStr( cChannel ) )
+      RETURN .F.
    ENDIF
 RETURN Eval( s_bSseChannelAuth, oReq, cChannel )
 

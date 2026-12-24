@@ -68,16 +68,20 @@ data hash for that client.
 
 ```clipper
 HIX_MwSessionSetup( ;
-   "HIXSID",     ;   // cookie name
-   3600,         ;   // TTL in seconds (1 hour)
-   60,           ;   // GC: clean expired every N calls
-   "memory",     ;   // storage: "memory" | "file"
-   "sessions/",  ;   // path (only if storage="file")
-   "sess_",      ;   // file prefix
-   .F.,          ;   // encrypt
-   "",           ;   // encryption seed
-   7 )               // cookie lifetime in days
+   "HIXSID",     ;   // cName       - cookie name
+   3600,         ;   // nTtl        - inactivity TTL in seconds (1 hour)
+   60,           ;   // nGcEvery    - GC: clean expired every N calls
+   "memory",     ;   // cStorage    - "memory" | "file"
+   "sessions/",  ;   // cPath       - directory (only if storage="file")
+   "sess_",      ;   // cPrefix     - file prefix
+   .F.,          ;   // lCrypt      - encrypt session files
+   "",           ;   // cSeed       - encryption key (lCrypt=.T.)
+   7,            ;   // nGcDays     - GC orphaned files older than N days
+   86400,        ;   // nMaxLife    - absolute max session lifetime in seconds (default 86400 = 24h)
+   300 )             // nGcIntervalS - periodic GC interval in seconds; 0=disable (default 300)
 ```
+
+The last two parameters are optional — omit them to use the defaults shown above.
 
 ### From the app - Fenix convention
 
@@ -250,7 +254,7 @@ are encrypted with the `seed`. Without the correct seed they can't be read.
 
 ```clipper
 HIX_MwSessionSetup( "HIXSID", 3600, 60, "file", "sessions/", "sess_", ;
-                    .T., "clave_secreta_de_app", 7 )
+                    .T., "app_secret_key", 7, 86400, 300 )
 ```
 
 > ⚠️ Changing the seed invalidates all existing sessions.

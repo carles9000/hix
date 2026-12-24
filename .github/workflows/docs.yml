@@ -7,24 +7,44 @@ on:
       - 'site-docs/**'
       - 'mkdocs.yml'
       - 'docs-requirements.txt'
+      - '.github/workflows/docs.yml'
 
+# Muse M-06: permisos mínimos — solo lo imprescindible para gh-deploy
+# empujar a la rama gh-pages. Sin pull-requests / packages / id-token.
 permissions:
   contents: write
 
+# Muse M-06: evita despliegues solapados que pisen un gh-deploy en curso.
+concurrency:
+  group: docs-deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      # Muse M-05: pin por SHA inmutable (equivale a v4.2.2). Renovar
+      # manualmente o vía Dependabot (.github/dependabot.yml).
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
           fetch-depth: 0
+          persist-credentials: true
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b  # v5.3.0
         with:
-          python-version: '3.x'
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: docs-requirements.txt
 
       - name: Install dependencies
-        run: pip install -r docs-requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install --require-hashes --no-deps -r docs-requirements.lock || \
+          pip install -r docs-requirements.txt
+
+      - name: Build (strict)
+        run: mkdocs build --strict
 
       - name: Deploy to GitHub Pages
-        run: mkdocs gh-deploy --force
+        run: mkdocs gh-deploy --force --no-history

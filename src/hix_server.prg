@@ -7,8 +7,8 @@
                Mozilla Public License, v. 2.0. (https://mozilla.org/MPL/2.0/).
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
-#DEFINE HIX_VERSION_SERVER                "2.7"
-#DEFINE HIX_SUBVERSION_SERVER             ""     // ".01"
+#DEFINE HIX_VERSION_SERVER                "2.8"
+#DEFINE HIX_SUBVERSION_SERVER             ""        // ".07"
 #DEFINE HIX_LOG_MODULE HIX_MOD_SERVER
 #DEFINE SW_SHOW                              5
 
@@ -248,12 +248,26 @@ METHOD Start( lModal ) CLASS THixServer
 
    ENDIF
 
+   // [Instinct I-04] Validar app.env contra whitelist antes de los gates
+   // fail-closed. Un typo ("prd", "production", "PROD-stage") no matchea
+   // "prod" en Lower/AllTrim → todos los gates posteriores se saltan en
+   // silencio. Abortamos aquí con mensaje explícito.
+   IF ! _HixServerAppEnvValid()
+
+      _HixRefuseBind( "app.env invalid", ;
+         "app.env='" + UConfig( "app", "env", "" ) + ;
+         "' not in {dev, prod, staging, test} — fix www/config.json [Instinct I-04]" )
+      RETURN Self
+
+   ENDIF
+
    // [Instinct #3] Verify that every middleware wired up by the operator
    // has a usable key. Runs in both hixstyle and programmatic modes; by
    // then, every *Setup — declarative or Harbour-side — has fired.
    IF ! HIX_ServerCheckRequiredKeys()
 
-      _LC( "off", "Missing required keys" )
+      _HixRefuseBind( "Missing required keys", ;
+         "required middleware key (jwt/csrf/session) absent, empty, or <32 chars in prod" )
       RETURN Self
 
    ENDIF
@@ -265,10 +279,70 @@ METHOD Start( lModal ) CLASS THixServer
    IF UConfig( "server", "ssl", .F. ) .AND. ;
       ::oSrvSocket != NIL .AND. ! ::oSrvSocket:lReady
 
-      le( "TLS enabled but certificate/private key not loaded — refusing to bind" )
-      HIX_BootLogAdd( "server", "init", .F., ;
-         "ssl=T but SSL context init FAILED — refusing to bind" )
-      _LC( "off", "TLS init failed" )
+      _HixRefuseBind( "TLS init failed", ;
+         "ssl=T but SSL context init FAILED — missing/invalid cert or private key" )
+      RETURN Self
+
+   ENDIF
+
+   // [A-05 segunda pasada] Config corrupta: si el hix.json existía
+   // pero no parseaba, HIX_LoadConfig levantó s_lCorrupt y cargó defaults
+   // en memoria. En prod eso significa arrancar con claves/puertos/firewall
+   // de fábrica — pérdida silenciosa de postura de seguridad. Rechazamos el
+   // bind y dejamos al operador reparar el JSON (el original está preservado
+   // como <file>.corrupt-<ts>). En dev lo permitimos para no bloquear a quien
+   // esté editando la config.
+   IF Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod" .AND. ;
+      HIX_ConfigLoadedCorrupt()
+
+      _HixRefuseBind( "Config corrupt", ;
+         "hix.json corrupt and env=prod — fix the JSON (or restore from <file>.corrupt-<ts>) [A-05]" )
+      RETURN Self
+
+   ENDIF
+
+   // [A-02 segunda pasada] Si HIX_KeysLoadFromAppConfig generó
+   // claves pero no pudo persistirlas (path bajo www, fichero no
+   // escribible, disco lleno), el store queda sólo en memoria: los
+   // tokens firmados morirán al reiniciar y las sesiones se invalidarán
+   // en caliente. En prod no es aceptable arrancar en ese estado — el
+   // operador debe arreglar HIX_KEYS_FILE antes de volver a atender
+   // tráfico. En dev el flag no bloquea para permitir ensayos locales.
+   IF Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod" .AND. ;
+      ! HIX_KeysPersistOk()
+
+      _HixRefuseBind( "Keys not persisted", ;
+         "keys generated but not persisted — fix HIX_KEYS_FILE path/permissions and restart [A-02]" )
+      RETURN Self
+
+   ENDIF
+
+   // [A-09] Fail-closed: en prod sin OS CSPRNG no arrancamos. Sin
+   // RAND_bytes, SID/CSRF/JTI caerían al fallback hb_RandomInt y toda
+   // la cadena de identificadores sería predecible. Preferimos no bind
+   // a exponer sesiones adivinables.
+   IF Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod" .AND. ;
+      ! HIX_RandAvailable()
+
+      _HixRefuseBind( "CSPRNG unavailable", ;
+         "env=prod and OS CSPRNG unavailable — install libcrypto or set env=dev [A-09]" )
+      RETURN Self
+
+   ENDIF
+
+   // [C-01 segunda pasada] Admin medio configurado: existe user o
+   // secret pero faltan passhash y password. HIX_AdminCheck redirigiría
+   // a /hix-setup y el primer visitante se instalaría como admin sin
+   // autenticación previa — takeover trivial del panel. Abortamos antes
+   // del bind: el operador debe completar las credenciales o limpiar la
+   // sección admin a mano. Solo aplica en env=prod — en dev permitimos
+   // arrancar para que el flujo /hix-setup funcione durante desarrollo
+   // (consistente con A-09 fail-closed arriba).
+   IF Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod" .AND. ;
+      HIX_AdminConfigIsHalfBaked()
+
+      _HixRefuseBind( "Admin half-configured", ;
+         "admin section half-configured (user/secret without passhash/password) — complete credentials or remove user/secret [C-01]" )
       RETURN Self
 
    ENDIF
@@ -509,7 +583,24 @@ METHOD _Init() CLASS THixServer
 
       ENDIF
 
-      IF ! Empty( UConfig( "firewall", "filter", "" ) )
+      IF Lower( AllTrim( UConfig( "firewall", "mode", "blacklist" ) ) ) == "disabled"
+         HIX_BootLogAdd( "server", "init", .T., "firewall disabled" )
+
+      ELSEIF Empty( UConfig( "firewall", "filter", "" ) )
+
+         // [Instinct I-01] required=true + filter vacío: no se puede
+         // cumplir "required" sin filter. Abort antes del bind.
+         IF _HixServerFirewallRequired()
+            HIX_BootLogAdd( "server", "init", .F., ;
+               "firewall required but filter is empty — refusing to bind" )
+            le( "firewall required but filter is empty — refusing to bind" )
+            _LC( "off", "Firewall required but empty" )
+            // [Instinct v2.7.4 encargo] Start() hace `IF ! ::_Init()` — Self
+            // (objeto) daría "Argument error conditional". Retornar .F.
+            RETURN .F.
+         ENDIF
+
+      ELSE
 
          IF ! HIX_FirewallSetup( UConfig( "firewall", "filter", "" ), ;
                UConfig( "firewall", "mode", "blacklist" ) )
@@ -528,7 +619,9 @@ METHOD _Init() CLASS THixServer
                le( "firewall required but setup failed: " + ;
                    HIX_FirewallLastError() + " — refusing to bind" )
                _LC( "off", "Firewall setup failed" )
-               RETURN Self
+               // [Instinct v2.7.4 encargo] ver nota más arriba — _Init()
+               // debe retornar .F. para que `IF ! ::_Init()` funcione.
+               RETURN .F.
             ENDIF
 
          ELSE
@@ -1057,12 +1150,16 @@ METHOD Use( xMw, cName ) CLASS THixServer
 
 RETURN Self
 
+// [Instinct v2.7.5 encargo #3] Antes devolvía Self silenciando el
+// resultado — un script de hot-reload no sabía si la nueva política
+// se aplicó o el server se quedó con la anterior. Ahora propagamos
+// el bool de HIX_FirewallSetup; una regla rechazada deja la política
+// anterior activa (copy-on-write en HIX_FirewallSetup).
 METHOD SetFirewall( cFilter, cMode ) CLASS THixServer
 
    hb_default( @cMode, "blacklist" )
-   HIX_FirewallSetup( cFilter, cMode )
 
-RETURN Self
+RETURN HIX_FirewallSetup( cFilter, cMode )
 
 METHOD RouteList() CLASS THixServer
 RETURN HIX_RouteList()
@@ -1449,6 +1546,29 @@ FUNCTION HIX_SetLifecycleHook( bBlock )
 
 RETURN NIL
 
+// ============================================================
+// [2a pasada p.8] _HixRefuseBind — razón unificada de rechazo del
+// bind. Antes cada gate llamaba a `le()` + `HIX_BootLogAdd` + `_LC` a
+// mano, y la razón solo se veía en el log file. Cuando el logger estaba
+// en estado "truncado" por un test previo (hix.log vacío), el operador
+// veía "Server On?" sin motivo visible. Este helper centraliza:
+//   - le()          → log file (como siempre)
+//   - BootLogAdd    → introspección runtime (HIX_BootLog())
+//   - _LC("off")    → lifecycle hook
+//   - OutErr        → siempre visible aunque el logger esté caído
+// ============================================================
+STATIC PROCEDURE _HixRefuseBind( cLabel, cDetail )
+
+   le( "Server:Start refuse bind — " + cLabel + " — " + cDetail )
+   HIX_BootLogAdd( "server", "init", .F., cDetail )
+   _LC( "off", cLabel )
+
+   // stderr sobrevive a cualquier estado del logger — el operador
+   // siempre tiene al menos una línea que explique por qué no arrancó.
+   OutErr( "HIX: refusing to bind — " + cLabel + " (" + cDetail + ")" + hb_eol() )
+
+RETURN
+
 STATIC PROCEDURE _LC( cState, cLabel )
 
    LOCAL bHook := _HixServerLifecycle()
@@ -1623,6 +1743,12 @@ STATIC FUNCTION _HixServerRequiredKeysAbort()
       RETURN .T.
    ENDIF
 
+   // [Instinct I-03] Opt-out explícito: HIX_KEYS_REQUIRED=warn degrada
+   // a warn aun en prod (la doc A-06 ya lo promete). Fail-open visible.
+   IF HB_ISSTRING( cEnv ) .AND. Lower( AllTrim( cEnv ) ) == "warn"
+      RETURN .F.
+   ENDIF
+
    // [Instinct 2.6.4 #4] `keys._on_missing` vive en www/config.json
    // (misma sección que las claves), no en hix.json. La doc de 2.6.3
    // ya lo citaba así; aquí alineamos el código con la doc. Mantenemos
@@ -1636,6 +1762,11 @@ STATIC FUNCTION _HixServerRequiredKeysAbort()
          RETURN .T.
       ENDIF
 
+      // [Instinct I-03] idem warn en config www
+      IF HB_ISSTRING( cCfg ) .AND. Lower( AllTrim( cCfg ) ) == "warn"
+         RETURN .F.
+      ENDIF
+
    ENDIF
 
    cCfg := UConfig( "keys", "_on_missing", "" )
@@ -1644,18 +1775,86 @@ STATIC FUNCTION _HixServerRequiredKeysAbort()
       RETURN .T.
    ENDIF
 
+   // [Instinct I-03] idem warn en hix.json
+   IF HB_ISSTRING( cCfg ) .AND. Lower( AllTrim( cCfg ) ) == "warn"
+      RETURN .F.
+   ENDIF
+
+   // [A-06] En prod sin override explícito, fail-closed por defecto.
+   // Opt-out: declarar `keys._on_missing = "warn"` en www/config.json
+   // o `hix.json`, o `HIX_KEYS_REQUIRED=warn` en el entorno.
+   IF Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod"
+      RETURN .T.
+   ENDIF
+
 RETURN .F.
 
-// [Instinct 2.6.4 #2] Firewall fail-closed opt-in. Checked by Start()
-// when HIX_FirewallSetup returned .F.; default fail-open (log WARN
-// and continue) is preserved when neither switch is active.
+// [Instinct 2.6.4 #2 / A-06 segunda pasada] Firewall fail-closed.
+// Checked por Start() cuando HIX_FirewallSetup devolvió .F.
+//
+// Matriz de decisión (de más fuerte a más débil):
+//   1) env HIX_FIREWALL_REQUIRED=abort|warn  → gana absoluto.
+//   2) firewall.required en config.json:
+//        .T. o "abort" → fail-closed.
+//        .F. o "warn"  → fail-open explícito (opt-out visible).
+//   3) Sin indicación: default = fail-closed en app.env=prod,
+//      fail-open en cualquier otro env (dev loops).
+//
+// La segunda pasada A-06 invierte el default anterior (siempre fail-open)
+// para alinear prod con el resto de boot gates (A-05, A-02, A-09).
+
+// [A-06] Expuesto para tests — mismo predicado que usa Start().
+FUNCTION HIX_ServerFirewallRequiredForTest()
+RETURN _HixServerFirewallRequired()
+
+// [Instinct I-04] Expuesto para tests — mismo predicado que usa Start().
+FUNCTION HIX_ServerAppEnvValidForTest()
+RETURN _HixServerAppEnvValid()
+
+// [Instinct I-03] Expuesto para tests — mismo predicado que usa el gate
+// de claves requeridas en Start().
+FUNCTION HIX_ServerRequiredKeysAbortForTest()
+RETURN _HixServerRequiredKeysAbort()
+
+// Whitelist estricta de app.env. Un valor fuera de esta lista hace
+// abortar Start() antes del bind. Si un proyecto necesita otro enum
+// (ej. "integration"), añádelo aquí explícitamente — la intención es
+// forzar revisión consciente.
+STATIC FUNCTION _HixServerAppEnvValid()
+
+   LOCAL cEnv   := Lower( AllTrim( UConfig( "app", "env", "prod" ) ) )
+   LOCAL aValid := { "dev", "prod", "staging", "test" }
+   LOCAL cItem
+
+   // Explicit length+exact comparison para blindar contra matches
+   // parciales en AScan sobre SET EXACT ambiguo.
+   IF Empty( cEnv )
+      RETURN .F.
+   ENDIF
+
+   FOR EACH cItem IN aValid
+      IF Len( cItem ) == Len( cEnv ) .AND. cItem == cEnv
+         RETURN .T.
+      ENDIF
+   NEXT
+
+RETURN .F.
+
+
 STATIC FUNCTION _HixServerFirewallRequired()
 
-   LOCAL cEnv := hb_GetEnv( "HIX_FIREWALL_REQUIRED" )
+   LOCAL cEnvVar := hb_GetEnv( "HIX_FIREWALL_REQUIRED" )
+   LOCAL cNorm
    LOCAL xCfg
 
-   IF HB_ISSTRING( cEnv ) .AND. Lower( AllTrim( cEnv ) ) == "abort"
-      RETURN .T.
+   IF HB_ISSTRING( cEnvVar ) .AND. ! Empty( cEnvVar )
+      cNorm := Lower( AllTrim( cEnvVar ) )
+      IF cNorm == "abort"
+         RETURN .T.
+      ENDIF
+      IF cNorm == "warn"
+         RETURN .F.
+      ENDIF
    ENDIF
 
    xCfg := UConfig( "firewall", "required", NIL )
@@ -1664,11 +1863,18 @@ STATIC FUNCTION _HixServerFirewallRequired()
       RETURN xCfg
    ENDIF
 
-   IF HB_ISSTRING( xCfg ) .AND. Lower( AllTrim( xCfg ) ) == "abort"
-      RETURN .T.
+   IF HB_ISSTRING( xCfg )
+      cNorm := Lower( AllTrim( xCfg ) )
+      IF cNorm == "abort"
+         RETURN .T.
+      ENDIF
+      IF cNorm == "warn"
+         RETURN .F.
+      ENDIF
    ENDIF
 
-RETURN .F.
+   // Default: fail-closed en prod, fail-open en el resto.
+   RETURN Lower( AllTrim( UConfig( "app", "env", "prod" ) ) ) == "prod"
 
 // --------------------------------------------------------- //
 

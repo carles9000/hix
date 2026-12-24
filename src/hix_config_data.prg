@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_config_data.prg
   Author.....: Carles Aubia (Charly 9000)
   Created....: 2026-06-30
@@ -14,6 +14,8 @@
                Mozilla Public License, v. 2.0. (https://mozilla.org/MPL/2.0/).
                Copyright (c) 2026 Carles Aubia Floresví - HIX Server Project
  -----------------------------------------------------------*/
+
+#include "hix_logger.ch"
 
 // --------------------------------------------------------------------------
 // SERVER
@@ -56,7 +58,7 @@
 #DEFINE DEFAULT_APP_DISPATCH_MODE   'full'
 #DEFINE DEFAULT_APP_AUTO_CLOSE_DBF   .T.
 #DEFINE DEFAULT_APP_AUTO_CLOSE_DBF_LOG  .F.
-#DEFINE DEFAULT_APP_ENV      'dev'
+#DEFINE DEFAULT_APP_ENV      'prod'
 #DEFINE DEFAULT_APP_DEBUG     .F.
 
 // --------------------------------------------------------------------------
@@ -112,6 +114,11 @@
 #DEFINE DEFAULT_POOL_REST_WORKERS_LONGPOLL 10
 #DEFINE DEFAULT_POOL_REST_QUEUE_SIZE  128
 #DEFINE DEFAULT_POOL_REST_STREAM_TIMEOUT_S 3600
+// [2a pasada A-10] Limites DoS SSE/long-poll por IP y totales.
+// 0 = sin limite. Los defaults copian la logica WS (B6) escalada a
+// 1/4 porque un mismo navegador abre tipicamente 1-2 streams a la vez.
+#DEFINE DEFAULT_POOL_REST_MAX_CONNECTIONS   256
+#DEFINE DEFAULT_POOL_REST_MAX_PER_IP         16
 
 // --------------------------------------------------------------------------
 // POOL HIX  (rutas /hix-* — monitor + endpoints externos/IA)
@@ -165,7 +172,7 @@
 // --------------------------------------------------------------------------
 // FIREWALL
 // --------------------------------------------------------------------------
-#DEFINE DEFAULT_FIREWALL_MODE    'blacklist'
+#DEFINE DEFAULT_FIREWALL_MODE    'disabled'
 #DEFINE DEFAULT_FIREWALL_FILTER    ''
 
 // --------------------------------------------------------------------------
@@ -288,6 +295,9 @@ FUNCTION HIX_InitDefault()
    hCfg[ 'pool_rest' ][ 'workers_longpoll' ]  := DEFAULT_POOL_REST_WORKERS_LONGPOLL
    hCfg[ 'pool_rest' ][ 'queue_size' ]    := DEFAULT_POOL_REST_QUEUE_SIZE
    hCfg[ 'pool_rest' ][ 'stream_timeout_s' ]  := DEFAULT_POOL_REST_STREAM_TIMEOUT_S
+   // [2a pasada A-10] limites DoS SSE/long-poll
+   hCfg[ 'pool_rest' ][ 'max_connections' ]  := DEFAULT_POOL_REST_MAX_CONNECTIONS
+   hCfg[ 'pool_rest' ][ 'max_per_ip' ]       := DEFAULT_POOL_REST_MAX_PER_IP
 
 // POOL HIX
    hCfg[ 'pool_hix' ]        := { => }
@@ -366,7 +376,7 @@ RETURN hCfg
 // ------------------------------------------------------------------ //
 FUNCTION HIX_ValidConfig( hConfig )
 
-   LOCAL hCfg, hSec, hSrc
+   LOCAL hCfg, hSec, hSrc, xVal, cNorm
 
    IF ! hb_IsHash( hConfig )
 
@@ -433,6 +443,26 @@ FUNCTION HIX_ValidConfig( hConfig )
    hSec[ 'password_min_length' ]  := _GetNumber( hSrc, 'password_min_length', hSec[ 'password_min_length' ] )
    hSec[ 'disable_legacy_login' ] := _GetLogic ( hSrc, 'disable_legacy_login', hSec[ 'disable_legacy_login' ] )
 
+   // [C-01] Overlay condicional de credenciales PBKDF2. No se
+   // añaden a los defaults para no cambiar el MD5 del fichero en
+   // instalaciones sin admin configurado, pero si existen en disco
+   // se preservan en memoria y en el round-trip (ValidConfig → save).
+   IF hb_IsHash( hSrc )
+      IF hb_HHasKey( hSrc, 'passhash' ) ; hSec[ 'passhash' ] := _GetString( hSrc, 'passhash', "" ) ; ENDIF
+      IF hb_HHasKey( hSrc, 'passalg'  ) ; hSec[ 'passalg'  ] := _GetString( hSrc, 'passalg',  "" ) ; ENDIF
+      IF hb_HHasKey( hSrc, 'passiter' ) ; hSec[ 'passiter' ] := _GetNumber( hSrc, 'passiter', 0  ) ; ENDIF
+      IF hb_HHasKey( hSrc, 'salt'     ) ; hSec[ 'salt'     ] := _GetString( hSrc, 'salt',     "" ) ; ENDIF
+      // [C-01 segunda pasada] Preservar flags admin opcionales que antes
+      // ValidConfig borraba en silencio: desactivar el guard same-origin
+      // (allow_no_origin) y los tres parámetros del freno login_*. Sin este
+      // overlay, cualquier SaveConfig posterior (añadir workers, cambiar puerto)
+      // reseteaba el freno de login a los defaults in-memory sin avisar.
+      IF hb_HHasKey( hSrc, 'allow_no_origin'    ) ; hSec[ 'allow_no_origin'    ] := _GetLogic ( hSrc, 'allow_no_origin',    .F. ) ; ENDIF
+      IF hb_HHasKey( hSrc, 'login_max_attempts' ) ; hSec[ 'login_max_attempts' ] := _GetNumber( hSrc, 'login_max_attempts', 0   ) ; ENDIF
+      IF hb_HHasKey( hSrc, 'login_window_s'     ) ; hSec[ 'login_window_s'     ] := _GetNumber( hSrc, 'login_window_s',     0   ) ; ENDIF
+      IF hb_HHasKey( hSrc, 'login_lockout_s'    ) ; hSec[ 'login_lockout_s'    ] := _GetNumber( hSrc, 'login_lockout_s',    0   ) ; ENDIF
+   ENDIF
+
 // DETECTOR
    hSec := hCfg[ 'detector' ]
    hSrc := _Section( hConfig, 'detector' )
@@ -449,6 +479,22 @@ FUNCTION HIX_ValidConfig( hConfig )
    hSec[ 'read_timeout_ms' ] := _GetNumber( hSrc, 'read_timeout_ms', hSec[ 'read_timeout_ms' ] )
    hSec[ 'keep_alive' ]  := _GetLogic ( hSrc, 'keep_alive', hSec[ 'keep_alive' ] )
    hSec[ 'keep_alive_max' ] := _GetNumber( hSrc, 'keep_alive_max', hSec[ 'keep_alive_max' ] )
+   // [M-02] Clamps defensivos. workers=0 deja el pool muerto (DoS);
+   // read_timeout_ms > 5min abre ventana para slow-loris; keep_alive_max
+   // negativo no tiene semántica. Si el operador configura un valor
+   // fuera de rango, se corrige con warning en log para dejar traza.
+   IF hSec[ 'workers' ] < 1
+      lw( "Config pool_http.workers=" + hb_NToS( hSec[ 'workers' ] ) + " clamped to 1" )
+      hSec[ 'workers' ] := 1
+   ENDIF
+   IF hSec[ 'read_timeout_ms' ] > 300000
+      lw( "Config pool_http.read_timeout_ms=" + hb_NToS( hSec[ 'read_timeout_ms' ] ) + " clamped to 300000" )
+      hSec[ 'read_timeout_ms' ] := 300000
+   ENDIF
+   IF hSec[ 'keep_alive_max' ] < 0
+      lw( "Config pool_http.keep_alive_max=" + hb_NToS( hSec[ 'keep_alive_max' ] ) + " clamped to 0" )
+      hSec[ 'keep_alive_max' ] := 0
+   ENDIF
 
 // POOL WS
    hSec := hCfg[ 'pool_ws' ]
@@ -474,6 +520,11 @@ FUNCTION HIX_ValidConfig( hConfig )
    hSec[ 'workers_longpoll' ] := _GetNumber( hSrc, 'workers_longpoll', hSec[ 'workers_longpoll' ] )
    hSec[ 'queue_size' ]  := _GetNumber( hSrc, 'queue_size', hSec[ 'queue_size' ] )
    hSec[ 'stream_timeout_s' ] := _GetNumber( hSrc, 'stream_timeout_s', hSec[ 'stream_timeout_s' ] )
+   // [2a pasada A-10] 0 = sin limite. Sin clampeo: la app puede
+   // necesitar valores altos en intranets (dashboards con muchos widgets
+   // SSE compartiendo origen).
+   hSec[ 'max_connections' ] := _GetNumber( hSrc, 'max_connections', hSec[ 'max_connections' ] )
+   hSec[ 'max_per_ip' ]      := _GetNumber( hSrc, 'max_per_ip',      hSec[ 'max_per_ip' ] )
 
 // POOL HIX
    hSec := hCfg[ 'pool_hix' ]
@@ -492,6 +543,13 @@ FUNCTION HIX_ValidConfig( hConfig )
    hSec[ 'lifetime' ]   := _GetNumber( hSrc, 'lifetime', hSec[ 'lifetime' ] )
    hSec[ 'gc_days' ]   := _GetNumber( hSrc, 'gc_days', hSec[ 'gc_days' ] )
    hSec[ 'gc_interval_s' ] := _GetNumber( hSrc, 'gc_interval_s', hSec[ 'gc_interval_s' ] )
+
+// [M-01] SECURITY — defaults declarados en línea ~309 pero sin
+// overlay: el `host_prefix: true` del hix.json del usuario se perdía
+// en cada ValidConfig. Añadir aquí cualquier flag futuro de security.
+   hSec := hCfg[ 'security' ]
+   hSrc := _Section( hConfig, 'security' )
+   hSec[ 'host_prefix' ] := _GetLogic( hSrc, 'host_prefix', hSec[ 'host_prefix' ] )
 
 // MONITOR
    hSec := hCfg[ 'monitor' ]
@@ -520,6 +578,21 @@ FUNCTION HIX_ValidConfig( hConfig )
    hSrc := _Section( hConfig, 'firewall' )
    hSec[ 'mode' ]    := _GetString( hSrc, 'mode', hSec[ 'mode' ] )
    hSec[ 'filter' ]   := _GetString( hSrc, 'filter', hSec[ 'filter' ] )
+   // [Instinct v2.7.4 encargo] firewall.required se perdía al reescribir
+   // el JSON porque el schema no lo copiaba. Preserva bool (true/false) y
+   // strings "abort"/"warn". Valores inválidos se dejan fuera (NIL) —
+   // _HixServerFirewallRequired cae al default env=prod.
+   IF hb_IsHash( hSrc ) .AND. hb_HHasKey( hSrc, 'required' )
+      xVal := hSrc[ 'required' ]
+      IF hb_IsLogical( xVal )
+         hSec[ 'required' ] := xVal
+      ELSEIF hb_IsString( xVal )
+         cNorm := Lower( AllTrim( xVal ) )
+         IF cNorm == 'abort' .OR. cNorm == 'warn'
+            hSec[ 'required' ] := cNorm
+         ENDIF
+      ENDIF
+   ENDIF
 
 // HIXSTYLE
    hSec := hCfg[ 'hixstyle' ]
@@ -547,7 +620,76 @@ FUNCTION HIX_ValidConfig( hConfig )
    hSec[ 'logger' ]   := _GetLogic( hSrc, 'logger', hSec[ 'logger' ] )
    hSec[ 'error' ]    := _GetLogic( hSrc, 'error', hSec[ 'error' ] )
 
+   // [M-03] Endurecimiento automático cuando env=prod. Si el
+   // operador no ha configurado credenciales admin, la UI expondría un
+   // panel sin protección efectiva — fail-closed: deshabilitar con
+   // warning. El operador puede volver a habilitarlo explícitamente
+   // configurando user+password (o passhash).
+   IF Lower( AllTrim( hb_HGetDef( hCfg[ 'app' ], 'env', 'prod' ) ) ) == 'prod'
+      hSec := hCfg[ 'admin' ]
+      IF hSec[ 'enabled' ] .AND. ;
+         Empty( hSec[ 'user' ] ) .AND. ;
+         Empty( hSec[ 'password' ] ) .AND. ;
+         Empty( hb_HGetDef( hSec, 'passhash', '' ) )
+         lw( "Config env=prod y admin sin credenciales — admin.enabled forzado a .F." )
+         hSec[ 'enabled' ] := .F.
+      ENDIF
+      // monitor: panel HTTP sin autenticación propia — su acceso lo
+      // guarda `firewall`. Si el operador no ha configurado firewall
+      // (modo 'off') y monitor está on, avisar en prod. No se
+      // deshabilita por ahora (es solo lectura de métricas).
+      IF hCfg[ 'monitor' ][ 'enabled' ] .AND. ;
+         Lower( AllTrim( hb_HGetDef( hCfg[ 'firewall' ], 'mode', 'off' ) ) ) == 'off'
+         lw( "Config env=prod y monitor habilitado sin firewall — panel métricas expuesto" )
+      ENDIF
+      // HTTP sin TLS en prod: solo warning (ssl=false puede ser deliberado
+      // tras proxy terminador TLS; no es fail-closed).
+      IF ! hCfg[ 'server' ][ 'ssl' ]
+         lw( "Config env=prod sin TLS directo (server.ssl=.F.) — asegúrate de tener proxy TLS delante" )
+      ENDIF
+   ENDIF
+
+   // [C-01 segunda pasada] Avisar sobre claves del hix.json que no
+   // forman parte del esquema conocido. Antes se descartaban en silencio
+   // (típico: un "admin.alow_no_origin" typo pasaba desapercibido y el
+   // panel seguía exigiendo Origin). No preservamos valores desconocidos
+   // — serían ruido sin semántica — pero sí dejamos traza visible.
+   _HixReportUnknownKeys( hConfig, hCfg )
+
 RETURN hCfg
+
+
+STATIC PROCEDURE _HixReportUnknownKeys( hSrc, hRef )
+
+   LOCAL aUnknown := {}
+   LOCAL cSec, aKeys, cKey
+
+   IF ! hb_IsHash( hSrc ) .OR. ! hb_IsHash( hRef )
+      RETURN
+   ENDIF
+
+   FOR EACH cSec IN hb_HKeys( hSrc )
+      IF ! hb_HHasKey( hRef, cSec )
+         AAdd( aUnknown, cSec )
+         LOOP
+      ENDIF
+      IF ! hb_IsHash( hSrc[ cSec ] ) .OR. ! hb_IsHash( hRef[ cSec ] )
+         LOOP
+      ENDIF
+      aKeys := hb_HKeys( hSrc[ cSec ] )
+      FOR EACH cKey IN aKeys
+         IF ! hb_HHasKey( hRef[ cSec ], cKey )
+            AAdd( aUnknown, cSec + "." + cKey )
+         ENDIF
+      NEXT
+   NEXT
+
+   IF Len( aUnknown ) > 0
+      lw( "HIX_ValidConfig: claves desconocidas descartadas → " + ;
+          hb_JsonEncode( aUnknown ) )
+   ENDIF
+
+RETURN
 
 
 // ------------------------------------------------------------------ //

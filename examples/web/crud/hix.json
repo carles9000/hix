@@ -84,7 +84,9 @@
     "workers_sse": 20,
     "workers_longpoll": 10,
     "queue_size": 128,
-    "stream_timeout_s": 3600
+    "stream_timeout_s": 3600,
+    "max_connections": 256,
+    "max_per_ip": 16
   },
   "pool_hix":
   {
@@ -127,7 +129,7 @@
   },
   "firewall":
   {
-    "mode": "blacklist",
+    "mode": "disabled",
     "filter": ""
   },
   "hixstyle":

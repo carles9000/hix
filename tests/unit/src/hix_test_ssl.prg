@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_ssl.prg
   Author.....: Charly 9000
   Created....: 2026-06-09
@@ -21,7 +21,7 @@
 
 STATIC s_oSrvSSL     := NIL
 STATIC s_hCfgBackup  := NIL   // snapshot de config para restaurar tras el test
-STATIC s_cCurlBin    := NIL   // cache de la ruta a curl.exe (NIL = sin resolver)
+STATIC s_cCurlBin    := NIL   // cache de la ruta a curl/curl.exe (NIL = sin resolver)
 
 STATIC PROCEDURE _TLog( cMsg )
    LOCAL cDir := hb_DirBase() + "traces" + hb_ps()
@@ -51,6 +51,12 @@ FUNCTION HIX_TestSSL_Run()
    LOCAL lHasCerts := File( hb_DirBase() + SSL_CERT ) .AND. File( hb_DirBase() + SSL_KEY )
 
    _TLog( "=== HIX_TestSSL_Run start ===" )
+   // [Claudia v2.7.6 E-04] En proceso nuevo, HIX_GetConfig() devuelve un
+   // hash vacío y _CfgTrace accede a hCfg["server"]["port"] → "Bound error"
+   // antes de probar TLS. HIX_LoadConfig() poblar la config con defaults
+   // (idempotente) y deja la traza funcional. La passada conjunta lo
+   // enmascaraba porque un grupo previo ya cargaba la config.
+   HIX_LoadConfig()
    _CfgTrace( "inicio" )
    _SslConfigDefaults( hCtx )
    _SslCtxFiles(       hCtx, lHasCerts )
@@ -60,8 +66,8 @@ FUNCTION HIX_TestSSL_Run()
       _CfgTrace( "post-Start" )
       IF s_oSrvSSL != NIL
          IF Empty( _CurlBin() )
-            HixTU_Check( hCtx, .F., "SSL: curl.exe no localizado — tests HTTPS saltados", "curl.exe", "missing" )
-            HixTM_Note( "curl.exe no encontrado: tests HTTPS saltados", "warn" )
+            HixTU_Check( hCtx, .F., "SSL: curl no localizado — tests HTTPS saltados", "curl", "missing" )
+            HixTM_Note( "curl no encontrado: tests HTTPS saltados", "warn" )
          ELSE
             _SslHttpsGet(     hCtx )
             _SslHttpsHeaders( hCtx )
@@ -326,31 +332,51 @@ RETURN
 // ============================================================
 // Helpers curl
 // ============================================================
-// Localiza curl.exe probando, en orden:
-//   1. El bundled del repo (..\bin\curl\curl.exe) — si algun dia se incluye.
-//   2. %SystemRoot%\System32\curl.exe — de serie en Windows 10 1803 (abril
-//      2018) y posteriores; es el caso normal en una maquina actual.
-//   3. Git for Windows, que trae su propio curl.
-//   4. Cualquier curl.exe accesible desde el PATH.
+// Localiza curl probando, en orden:
+//   Windows:
+//     1. El bundled del repo (..\bin\curl\curl.exe) — si algun dia se incluye.
+//     2. %SystemRoot%\System32\curl.exe — de serie en Windows 10 1803 (abril
+//        2018) y posteriores; es el caso normal en una maquina actual.
+//     3. Git for Windows, que trae su propio curl.
+//     4. Cualquier curl.exe accesible desde el PATH.
+//   Linux/Unix:
+//     1. /usr/bin/curl (paquete estándar en Debian/Ubuntu/RHEL).
+//     2. /usr/local/bin/curl (build manual).
+//     3. "curl" del PATH.
+// [2a pasada p.8] En Linux el test se saltaba porque solo buscaba
+// curl.exe — sin él se perdían 9 checks HTTPS (3423 en vez de 3432).
 // Si ninguno responde, devuelve "" y los tests HTTPS se marcan como saltados.
 STATIC FUNCTION _CurlBin()
    LOCAL cTry, cOut := "", cErr := ""
    LOCAL aTry
+   LOCAL cProbe
+#if defined( __PLATFORM__WINDOWS )
+   LOCAL cExe := "curl.exe"
+#else
+   LOCAL cExe := "curl"
+#endif
 
    IF s_cCurlBin == NIL
       s_cCurlBin := ""
+#if defined( __PLATFORM__WINDOWS )
       aTry := { ;
          hb_DirBase() + ".." + hb_ps() + "bin" + hb_ps() + "curl" + hb_ps() + "curl.exe", ;
          GetEnv( "SystemRoot" ) + hb_ps() + "System32" + hb_ps() + "curl.exe", ;
          GetEnv( "ProgramFiles" ) + hb_ps() + "Git" + hb_ps() + "mingw64" + hb_ps() + "bin" + hb_ps() + "curl.exe" }
+#else
+      aTry := { "/usr/bin/curl", "/usr/local/bin/curl", "/bin/curl" }
+#endif
       FOR EACH cTry IN aTry
          IF ! Empty( cTry ) .AND. File( cTry )
             s_cCurlBin := cTry
             EXIT
          ENDIF
       NEXT
-      IF Empty( s_cCurlBin ) .AND. hb_processRun( "curl.exe --version", , @cOut, @cErr ) == 0
-         s_cCurlBin := "curl.exe"   // disponible en el PATH
+      IF Empty( s_cCurlBin )
+         cProbe := cExe + " --version"
+         IF hb_processRun( cProbe, , @cOut, @cErr ) == 0
+            s_cCurlBin := cExe   // disponible en el PATH
+         ENDIF
       ENDIF
       _TLog( "curl bin=" + iif( Empty( s_cCurlBin ), "<no encontrado>", s_cCurlBin ) )
    ENDIF

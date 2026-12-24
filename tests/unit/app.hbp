@@ -1,4 +1,4 @@
--n
+﻿-n
 -w1
 -es2
 -inc
@@ -195,6 +195,31 @@ src/hix_test_audit_h16.prg
 
 # v2.7.0 — Instinct 2.6.3 #4: config HTTP sincera
 src/hix_test_audit_i.prg
+
+# Security audit regression tests
+src/hix_test_c01.prg
+src/hix_test_a01.prg
+src/hix_test_a02.prg
+src/hix_test_a05.prg
+src/hix_test_a06.prg
+src/hix_test_a07.prg
+src/hix_test_a08.prg
+src/hix_test_a10.prg
+src/hix_test_m01.prg
+src/hix_test_m02.prg
+src/hix_test_m03.prg
+src/hix_test_m04.prg
+src/hix_test_m10.prg
+src/hix_test_m11.prg
+src/hix_test_m13.prg
+src/hix_test_m14.prg
+src/hix_test_a09.prg
+src/hix_test_mw_basicauth.prg
+src/hix_test_mw_httpsredirect.prg
+src/hix_test_mw_ctguard.prg
+
+# Instinct audit 2026-12-13 — regression tests v2.7.4
+src/hix_test_instinct.prg
 
 # Libs
 -L${hix}/lib/${hb_compiler}

@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: wdo_sqlite3.prg
   Author.....: Charly 9000
   Created....: 2026-10-05
@@ -1235,6 +1235,17 @@ RETU NIL
 //	-------------------------------------------------------  //
 //  SQL escape for SQLite. Doubles single quotes; backslash is NOT
 //  an escape character in SQLite.
+//
+//  M-09 WARNING: text-level escape is a FOOTGUN. It cubre comillas
+//  simples pero no:
+//    - literales numericos sin comillas (`id=` + input → 1 OR 1=1).
+//    - identificadores (table/column names).
+//    - operadores / keywords inyectados ("1; ATTACH DATABASE...").
+//    - cadenas con NULL byte / UTF-8 malformado.
+//  Preferir `Prepare(...)` + `Bind(...)` (parametros ligados) o
+//  `PrepareBin` — esta funcion existe solo para flujos legacy que
+//  construyen SQL por string. En codigo nuevo tratarla como deprecated.
+//	-------------------------------------------------------  //
 
 FUNCTION wdo_sqlite3_addslashes( c )
 RETU StrTran( c, "'", "''" )

@@ -275,6 +275,14 @@ FUNCTION HIX_AdminLoginPost( oReq )
       // logout). Sin JTI, dos nTs iguales (misma seg) producían tokens
       // indistinguibles y logout no podía revocar solo uno.
       cCookieVal := _HixAdminNewJti()
+      // [A-09] JTI vacío = CSPRNG no disponible en prod → rechazamos
+      // emitir el cookie admin en vez de firmar un identificador predecible.
+      IF Empty( cCookieVal )
+         le( "admin_login_abort: CSPRNG no disponible (A-09 fail-closed)" )
+         oReq:Respond( _HixAdminLoginPage( _( 'ADMIN_ERR_CREDENTIALS' ), cNext, ;
+            _HixAdminLoginCsrfIssue( oReq ) ), 503, "html" )
+         RETURN NIL
+      ENDIF
       cSign      := _HixAdminSign( cAdminSecret, nTs, cCookieVal )
       cCookieVal := hb_NToS( nTs ) + ":" + cCookieVal + ":" + cSign
       HIX_SetCookie( oReq, "hix_admin", cCookieVal, nMinutes * 60, "Strict" )
@@ -424,6 +432,33 @@ STATIC FUNCTION _HixAdminHasCredentials()
    // Nuevo formato (v2.5.1+): passhash. Legacy (v2.5.0): password.
 RETURN ! Empty( UConfig( "admin", "passhash", "" ) ) .OR. ;
        ! Empty( UConfig( "admin", "password", "" ) )
+
+// ============================================================
+// [C-01 segunda pasada] HIX_AdminConfigIsHalfBaked —
+// .T. si admin está en un estado peligroso: existen user o secret
+// pero faltan tanto passhash (PBKDF2) como password (legacy). Un
+// admin así hace que HIX_AdminCheck redirija a /hix-setup y el
+// primero en golpearlo se instale como admin sin autenticación.
+// Público para que Start() lo use como gate y el test lo verifique
+// sin arrancar el servidor.
+// ============================================================
+FUNCTION HIX_AdminConfigIsHalfBaked()
+
+   LOCAL lEnabled := UConfig( "admin", "enabled", .F. )
+   LOCAL cUser    := AllTrim( UConfig( "admin", "user",     "" ) )
+   LOCAL cSecret  := AllTrim( UConfig( "admin", "secret",   "" ) )
+   LOCAL cHash    := AllTrim( UConfig( "admin", "passhash", "" ) )
+   LOCAL cLegacy  := AllTrim( UConfig( "admin", "password", "" ) )
+
+   IF ! lEnabled
+      RETURN .F.
+   ENDIF
+
+   IF Empty( cUser ) .AND. Empty( cSecret )
+      RETURN .F.
+   ENDIF
+
+RETURN Empty( cHash ) .AND. Empty( cLegacy )
 
 // Aplica user/password en hix.json. Devuelve .T. si OK; si falla rellena cErr
 // con un código estable: "already_configured" | "user_empty" | "password_short" |
@@ -593,10 +628,17 @@ RETURN Lower( hb_HMAC_SHA256( hb_NToS( nTs ) + ":" + cJti, cSecret ) )
 
 // [A5] JTI aleatorio: 32 hex (128 bits) a partir de reloj + millis + random.
 // [H13] Random proviene de HIX_EntropyChunk (OS CSPRNG → RAND_bytes).
+// [A-09] Sin CSPRNG en prod: NIL propaga como "" para que el emisor
+// del token admin rechace emitirlo.
 STATIC FUNCTION _HixAdminNewJti()
-   LOCAL cMsg := hb_NToS( _HixNowSecs()     ) + ":" + ;
-                 hb_NToS( hb_MilliSeconds() ) + ":" + ;
-                 HIX_EntropyChunk()
+   LOCAL cEntropy, cMsg
+   cEntropy := HIX_EntropyChunk()
+   IF cEntropy == NIL
+      RETURN ""
+   ENDIF
+   cMsg := hb_NToS( _HixNowSecs()     ) + ":" + ;
+           hb_NToS( hb_MilliSeconds() ) + ":" + ;
+           cEntropy
 RETURN Left( Lower( hb_HMAC_SHA256( cMsg, "hix-admin-jti" ) ), 32 )
 
 // [A5] Marca el JTI como revocado, con epoch de expiración para poder

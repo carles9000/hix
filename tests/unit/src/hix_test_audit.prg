@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_test_audit.prg
   Author.....: Charly 9000
   Created....: 2026-09-13
@@ -4655,7 +4655,7 @@ STATIC PROCEDURE _AudA03402_CorruptJsonFallsBack( hCtx )
 
    LOCAL cTmp  := hb_DirTemp() + "hix_a3402_" + hb_NToS( Int( hb_MilliSeconds() ) ) + ".json"
    LOCAL hCfg
-   LOCAL cAfter
+   LOCAL aBak
 
    hb_MemoWrit( cTmp, "ESTO NO ES JSON {{{{{" )
    HIX_SetConfig( { => } )
@@ -4667,15 +4667,16 @@ STATIC PROCEDURE _AudA03402_CorruptJsonFallsBack( hCtx )
       "A3.4.2: JSON corrupto devuelve hash defaults valido", ".T.", ;
       iif( hb_IsHash( hCfg ), ".T.", ".F." ) )
 
-   // The file should have been overwritten with valid JSON
-   cAfter := hb_MemoRead( cTmp )
+   // [A-05] El fix renombra el fichero corrupto a <name>.corrupt-<ts>
+   // en lugar de sobreescribirlo (preserva evidencia forense).
+   aBak := hb_DirScan( hb_DirTemp(), hb_FNameNameExt( cTmp ) + ".corrupt-*" )
 
-   HixTU_Check( hCtx, hb_IsHash( hb_jsonDecode( cAfter ) ) .OR. ;
-                       hb_IsHash( hb_jsonDecode( SubStr( cAfter, At( "{", cAfter ) ) ) ), ;
-      "A3.4.2: fichero sobreescrito con JSON valido", ".T.", ;
-      iif( Len( cAfter ) > 0, "non-empty", "empty" ) )
+   HixTU_Check( hCtx, Len( aBak ) > 0, ;
+      "A3.4.2: fichero corrupto renombrado a .corrupt-<ts>", ">=1 backup", ;
+      hb_NToS( Len( aBak ) ) )
 
    HIX_SafeErase( cTmp )
+   AEval( aBak, {|a| HIX_SafeErase( hb_DirTemp() + a[ 1 ] ) } )
 
 RETURN
 

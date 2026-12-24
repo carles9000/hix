@@ -1,4 +1,4 @@
-/*-----------------------------------------------------------
+﻿/*-----------------------------------------------------------
   File ......: hix_config.prg
   Author.....: Carles Aubia (Charly 9000)
   Created....: 2026-06-30
@@ -24,6 +24,12 @@
 STATIC s_hConfig      := { => }
 STATIC s_mtxSave      := NIL
 STATIC s_pKernel32    := NIL
+
+// [A-05] Flag levantado por HIX_LoadConfig cuando el JSON existe
+// pero no parsea. El boot gate en THixServer:Start lo lee en env=prod
+// para rechazar el bind: config corrupta nunca debe degradar a defaults
+// silenciosamente en producción. El flag se resetea en cada LoadConfig.
+STATIC s_lCorrupt     := .F.
 
 INIT PROCEDURE _HixConfigGlobalInit()
    s_mtxSave := hb_mutexCreate()
@@ -87,6 +93,29 @@ FUNCTION HIX_SetConfig( hCfg )
 RETURN NIL
 
 // ------------------------------------------------------------------ //
+// [A-05] HIX_ConfigLoadedCorrupt — .T. si la última carga vio
+// un hix.json existente pero no parseable. El boot gate en
+// THixServer:Start lo consulta en env=prod para rechazar el bind.
+// Un LoadConfig posterior con JSON válido lo resetea a .F.
+// ------------------------------------------------------------------ //
+FUNCTION HIX_ConfigLoadedCorrupt() ; RETURN s_lCorrupt
+
+// ------------------------------------------------------------------ //
+// [A-05] Test hook — fija el flag para que el boot gate se
+// pueda ejercitar sin tener que corromper un fichero real.
+// Devuelve el valor previo.
+// ------------------------------------------------------------------ //
+FUNCTION HIX_ConfigSetCorruptForTest( lNew )
+
+   LOCAL lPrev := s_lCorrupt
+
+   IF HB_ISLOGICAL( lNew )
+      s_lCorrupt := lNew
+   ENDIF
+
+RETURN lPrev
+
+// ------------------------------------------------------------------ //
 // HIX_LoadConfig — load hix.json into memory.
 // If file missing -> seed from defaults and persist.
 // If file present -> parse, validate, re-persist if validation
@@ -96,6 +125,7 @@ FUNCTION HIX_LoadConfig( cFile, lForce )
 
    LOCAL hCfg := { => }
    LOCAL cRaw, nHeader, cMacIni, cMacEnd
+   LOCAL cCorrupt
    LOCAL lExplicit := ( PCount() >= 1 .AND. ValType( cFile ) == "C" )  // [A3.4.1] != NIL fails with SET EXACT OFF
 
    hb_default( @cFile,  HIX_FileConfig() )
@@ -109,6 +139,10 @@ FUNCTION HIX_LoadConfig( cFile, lForce )
       RETURN s_hConfig
 
    ENDIF
+
+// [A-05] Reset del flag en cada carga real. Una carga posterior
+// válida debe limpiar un corrupto previo; en reload forzado también.
+   s_lCorrupt := .F.
 
    IF ! File( cFile )
 
@@ -144,12 +178,23 @@ FUNCTION HIX_LoadConfig( cFile, lForce )
 
    IF ! hb_IsHash( hCfg )
 
-// [A3.4.2] Corrupt JSON: warn operator before overwriting with defaults.
+// [A-05] Corrupt JSON: preserve original by renaming to
+// <file>.corrupt-<unix-ts>. Fall back to defaults in memory only —
+// never overwrite the operator's bytes silently. El flag s_lCorrupt
+// queda activo para que el boot gate en Start() rechace el bind en
+// env=prod (segunda pasada A-05: no arrancar con defaults).
       le( "HIX_LoadConfig: JSON invalido en '" + cFile + "'" )
-      lw( "HIX_LoadConfig: restaurando defaults y sobreescribiendo '" + cFile + "'" )
+      s_lCorrupt := .T.
+
+      cCorrupt := cFile + ".corrupt-" + hb_NToS( Int( hb_TToSec( hb_DateTime() ) ) )
+      IF FRename( cFile, cCorrupt ) == 0
+         lw( "HIX_LoadConfig: backup en '" + cCorrupt + "' — usando defaults en memoria" )
+      ELSE
+         le( "HIX_LoadConfig: no se pudo renombrar '" + cFile + "' — defaults solo en memoria" )
+      ENDIF
+
       hCfg := HIX_InitDefault()
       HIX_SetConfig( hCfg )
-      HIX_SaveConfig( hCfg, cFile )
 
       RETURN hCfg
 

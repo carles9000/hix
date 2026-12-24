@@ -40,6 +40,14 @@ STATIC s_nWsActive  := 0
 STATIC s_hWsPerIp   := NIL
 STATIC s_oWsConnMtx := NIL
 
+// M-10: politica de validacion de Origin.
+//   s_cOriginPolicy ∈ { "off", "same-origin", "allowlist" }
+//   s_aOriginAllow   lista de origenes permitidos cuando policy = allowlist
+// Default "off" preserva comportamiento previo. Apps que autentican el
+// WS por cookie deben llamar HIX_WsOriginSetup() antes de Start.
+STATIC s_cOriginPolicy := "off"
+STATIC s_aOriginAllow  := {}
+
 // ============================================================
 // THixWsConn — conexión WebSocket activa, pasada a los callbacks
 // ============================================================
@@ -434,6 +442,15 @@ FUNCTION HIX_WsHandshake( oReq )
       RETURN .F.
    ENDIF
 
+   // M-10: validacion de Origin antes del 101. Previene CSWSH cuando
+   // la app autentica el WS por cookie de sesion. Policy "off" conserva
+   // el comportamiento previo. Vease HIX_WsOriginSetup().
+   IF ! _HixWsOriginAllowed( oReq )
+      le( "WS: Origin rejected [" + oReq:Header( "origin", "" ) + "] from " + oReq:cIP )
+      HIX_ResponseRaw( oReq:oIO, hb_jsonEncode( { "error" => _( 'ERR_FORBIDDEN' ) } ), "json", 403, .F. )
+      RETURN .F.
+   ENDIF
+
    cKey := oReq:Header( "sec-websocket-key", "" )
 
    IF Empty( cKey )
@@ -458,6 +475,132 @@ FUNCTION HIX_WsHandshake( oReq )
       Chr( 13 ) + Chr( 10 )
 
 RETURN oReq:oIO:Write( cResp )
+
+// ============================================================
+// M-10: configura la politica de validacion de Origin.
+//   cPolicy:
+//     "off"         -> no valida (default)
+//     "same-origin" -> Origin host debe coincidir con Host del request
+//     "allowlist"   -> Origin debe estar en aAllow (lista de "scheme://host[:port]")
+//   aAllow es ignorado salvo para policy "allowlist". Case-insensitive.
+FUNCTION HIX_WsOriginSetup( cPolicy, aAllow )
+
+   LOCAL cLow, cItem
+
+   cLow := Lower( AllTrim( hb_defaultValue( cPolicy, "off" ) ) )
+
+   DO CASE
+   CASE cLow == "off"
+      s_cOriginPolicy := "off"
+      s_aOriginAllow  := {}
+   CASE cLow == "same-origin" .OR. cLow == "sameorigin"
+      s_cOriginPolicy := "same-origin"
+      s_aOriginAllow  := {}
+   CASE cLow == "allowlist"
+      s_cOriginPolicy := "allowlist"
+      s_aOriginAllow  := {}
+      IF HB_ISARRAY( aAllow )
+         FOR EACH cItem IN aAllow
+            IF HB_ISSTRING( cItem ) .AND. ! Empty( cItem )
+               AAdd( s_aOriginAllow, Lower( AllTrim( cItem ) ) )
+            ENDIF
+         NEXT
+      ENDIF
+   OTHERWISE
+      lw( "HIX_WsOriginSetup: policy desconocida '" + cPolicy + "' — se mantiene 'off'" )
+   ENDCASE
+
+RETURN NIL
+
+FUNCTION HIX_WsOriginPolicy()
+RETURN s_cOriginPolicy
+
+FUNCTION HIX_WsOriginAllow()
+RETURN AClone( s_aOriginAllow )
+
+STATIC FUNCTION _HixWsOriginAllowed( oReq )
+
+   LOCAL cOrigin, cOriginLow, cHost, cItem
+
+   IF s_cOriginPolicy == "off"
+      RETURN .T.
+   ENDIF
+
+   cOrigin := AllTrim( oReq:Header( "origin", "" ) )
+
+   // Sin Origin -> clientes no-browser; same-origin / allowlist rechazan por defecto.
+   IF Empty( cOrigin )
+      RETURN .F.
+   ENDIF
+
+   cOriginLow := Lower( cOrigin )
+
+   IF s_cOriginPolicy == "allowlist"
+      FOR EACH cItem IN s_aOriginAllow
+         IF cOriginLow == cItem
+            RETURN .T.
+         ENDIF
+      NEXT
+      RETURN .F.
+   ENDIF
+
+   // [Instinct I-05] same-origin: comparar scheme+host del Origin contra
+   // el scheme real de la petición + Host header. Sin scheme, un Origin
+   // "http://host" pasaría contra WSS; con scheme bloqueamos el downgrade.
+   cHost := Lower( AllTrim( oReq:Header( "host", "" ) ) )
+   IF Empty( cHost )
+      RETURN .F.
+   ENDIF
+
+RETURN _HixWsOriginMatch( cOriginLow, oReq:IsHttps(), cHost )
+
+// [Instinct I-05] Expuesto para tests — mismo predicado que usa el
+// policy check same-origin.
+FUNCTION HIX_WsOriginMatchForTest( cOriginLow, lHttps, cHost )
+RETURN _HixWsOriginMatch( Lower( cOriginLow ), lHttps, Lower( cHost ) )
+
+STATIC FUNCTION _HixWsOriginMatch( cOriginLow, lHttps, cHost )
+
+   LOCAL cScheme     := iif( lHttps, "https", "http" )
+   LOCAL cExpected   := cScheme + "://" + cHost
+   LOCAL cOriginNorm := _HixWsOriginNormalize( cOriginLow )
+   LOCAL cExpNorm    := _HixWsOriginNormalize( cExpected  )
+
+RETURN Len( cOriginNorm ) == Len( cExpNorm ) .AND. cOriginNorm == cExpNorm
+
+// Normaliza un origin "scheme://host[:port][/path]" dejando scheme + host
+// (+ puerto explícito si no es implícito). El scheme se extrae del origin
+// mismo — NUNCA se "reconstruye" desde fuera: eso enmascararía el downgrade.
+STATIC FUNCTION _HixWsOriginNormalize( cOrig )
+
+   LOCAL nPos, cScheme, cHostPort, cHost, cPort, nColon
+
+   nPos := At( "://", cOrig )
+   IF nPos == 0
+      RETURN cOrig
+   ENDIF
+
+   cScheme   := Left( cOrig, nPos - 1 )
+   cHostPort := SubStr( cOrig, nPos + 3 )
+
+   // Quitar path/query si lo hay.
+   nPos := At( "/", cHostPort )
+   IF nPos > 0
+      cHostPort := Left( cHostPort, nPos - 1 )
+   ENDIF
+
+   nColon := At( ":", cHostPort )
+   IF nColon > 0
+      cHost := Left( cHostPort, nColon - 1 )
+      cPort := SubStr( cHostPort, nColon + 1 )
+      IF ( Len( cScheme ) == 4 .AND. cScheme == "http"  .AND. cPort == "80"  ) .OR. ;
+         ( Len( cScheme ) == 5 .AND. cScheme == "https" .AND. cPort == "443" )
+         cHostPort := cHost
+      ENDIF
+   ENDIF
+
+RETURN cScheme + "://" + cHostPort
+
 
 // ============================================================
 STATIC FUNCTION _HixWSFrameLoop( oConn, bOnMessage )

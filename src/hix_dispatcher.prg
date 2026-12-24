@@ -23,12 +23,18 @@ STATIC s_hAbortMap := NIL
 // ningun path con un segmento que empiece por "." es servible (dotfiles
 // como .env, .htaccess, .git/config). PRG/HRB tienen su propia gate via
 // _HixExecAllowedForRelDir — no van en esta lista.
+// Grupos (orden en el literal):
+//   data xBase / Harbour toolchain / Harbour headers / backups /
+//   crypto material / M-11: config, logs/dumps/DB, misc sensibles
 STATIC s_aBlockedExts := { ;
-   "dbf", "cdx", "fpt", "dbt", "ntx",       ;   // Harbour/xBase data files
-   "hbp", "hbx", "hbs", "hbm", "hbc", "hbt",;   // Harbour project/toolchain
-   "ch",  "hbh",                            ;   // Harbour headers
-   "bak", "swp", "tmp", "old",              ;   // backups/editores
-   "pem", "key", "crt", "cer", "pfx", "p12" ;   // crypto material
+   "dbf", "cdx", "fpt", "dbt", "ntx",                     ;
+   "hbp", "hbx", "hbs", "hbm", "hbc", "hbt",              ;
+   "ch",  "hbh",                                          ;
+   "bak", "swp", "tmp", "old",                            ;
+   "pem", "key", "crt", "cer", "pfx", "p12",              ;
+   "json", "ini", "yaml", "yml", "toml", "conf", "cfg",   ;
+   "log", "sql", "sqlite", "db",                          ;
+   "xml", "env"                                           ;
 }
 
 CLASS THixDispatcher
@@ -673,6 +679,11 @@ STATIC FUNCTION _HixExtBlacklisted( cPath )
    ENDIF
 
 RETURN AScan( s_aBlockedExts, {| x | x == cExt } ) > 0
+
+
+// M-11 — wrapper publico para tests unitarios. No usar en hot path.
+FUNCTION HIX_ExtBlacklisted( cPath )
+RETURN _HixExtBlacklisted( cPath )
 
 
 // ============================================================

@@ -34,7 +34,7 @@
 
     The first run encrypts the DB file in place (AES-256-CBC + HMAC
     SHA-512 per page). After that `sqlcipher.exe` cannot open it
-    without the key. See `.claude/rules/hix_bible.md` §18 for the
+    without the key. See the HIX Bible §18 for the
     full API reference, including `Rekey` and `GetCipherInfo`.
 
 5.- (Optional) To clear the demo DB, stop the server and delete:

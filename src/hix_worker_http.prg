@@ -218,7 +218,16 @@ STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode, nReadTime
 
    ENDIF
 
-   lKeepAlive := oReq:lKeepAlive
+   // [A-08] AND con la decisión del servidor que llega por
+   // referencia desde el loop (_HixKeepAliveContinue fija .F.
+   // cuando el kill-switch está armado). Sobreescribir sin AND
+   // convertía keep_alive/keep_alive_max en placebo.
+   // [2a pasada A-08] Reflejar la decisión fusionada en oReq
+   // ANTES del dispatch: oReq:Respond emite "Connection:" leyendo
+   // ::lKeepAlive — si solo actualizamos el local, la cabecera
+   // decía "keep-alive" aunque el worker fuera a cerrar.
+   oReq:lKeepAlive := oReq:lKeepAlive .AND. lKeepAlive
+   lKeepAlive      := oReq:lKeepAlive
 
    IF ! _HixHostAllowed( oReq:Header( "host", "" ) )
 
@@ -335,7 +344,11 @@ STATIC FUNCTION _HixHTTPProcessOne( oIO, cIP, lKeepAlive, lStreamMode, nReadTime
 
       HIX_AnomalyRecord( cIP, oReq:nResponseStatus )
 
-      lKeepAlive := oReq:lKeepAlive
+      // [A-08] Ver nota arriba — AND con la autoridad del servidor.
+      // Mantener los dos en sincronía tras el dispatch por si el handler
+      // tocó oReq:lKeepAlive (p.ej. SSE que fuerza close).
+      oReq:lKeepAlive := oReq:lKeepAlive .AND. lKeepAlive
+      lKeepAlive      := oReq:lKeepAlive
 
    FINALLY
       HIX_SetContext( NIL )

@@ -121,17 +121,17 @@
       }
     },
     "hixstyle/middleware/mw_list.md": {
-      "es_sha": "24cf2d8281b22fa82d263b50ca245e72bc12f132",
+      "es_sha": "0518243c0cb6328db3f02b1188dd8eb30f7c80a1",
       "translations": {
         "en": {
-          "sha": "24cf2d8281b22fa82d263b50ca245e72bc12f132",
-          "translated_at": "2026-07-16T11:55:29Z",
-          "translator": "bootstrap"
+          "sha": "9cf81091cb4fce78e4b7c2e5b733f4f1d2cec77f",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         },
         "it": {
-          "sha": "62f139c133fc19b86331016b4ac5ca788c700887",
-          "translated_at": "2026-08-09T12:07:20Z",
-          "translator": "minimax-m3"
+          "sha": "7b1e78e91cc67062508782ed9e53b29cea57f4e7",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         }
       }
     },
@@ -324,17 +324,17 @@
       }
     },
     "hixstyle/seguridad/jwt.md": {
-      "es_sha": "9c20d139c228aae4e5ec3e08216875b89b477e79",
+      "es_sha": "86d7bf8917733ef8abf0094b5dd6d0ee6f8b0cd8",
       "translations": {
         "en": {
-          "sha": "9c20d139c228aae4e5ec3e08216875b89b477e79",
-          "translated_at": "2026-07-16T11:55:29Z",
-          "translator": "bootstrap"
+          "sha": "6f1d63aa7838dfddd0ec21f3760e634230b1b8f4",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         },
         "it": {
-          "sha": "7e4864d529e395f498d3b1b108fc4b7a712086cd",
-          "translated_at": "2026-08-09T12:07:20Z",
-          "translator": "minimax-m3"
+          "sha": "81bc002d2ef347cced7c92c0f1a62f51d6d85232",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         }
       }
     },
@@ -369,17 +369,17 @@
       }
     },
     "hixstyle/seguridad/sesiones.md": {
-      "es_sha": "dd3449cc0f82b11bf7704c3fe5148187e9fb7cee",
+      "es_sha": "9d53db02aca57237011be11ba3cc45df4823fcb4",
       "translations": {
         "en": {
-          "sha": "dd3449cc0f82b11bf7704c3fe5148187e9fb7cee",
-          "translated_at": "2026-07-16T11:55:29Z",
-          "translator": "bootstrap"
+          "sha": "92dd9b5ede722dccd310a6615735dd9347e89aa4",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         },
         "it": {
-          "sha": "57a4cc3d1b83d3a0c64f3ac3decb324f9aace00e",
-          "translated_at": "2026-08-09T12:07:20Z",
-          "translator": "minimax-m3"
+          "sha": "5140bdc1a053c8f950cd482ccb6e4bad09ad375e",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         }
       }
     },
@@ -638,17 +638,17 @@
       }
     },
     "programacion/error_codes.md": {
-      "es_sha": "ad9531ecdd0f9e40a92ffc9c5ba548a4edd4d18d",
+      "es_sha": "0875794fc552458f1fb3d1582a5c1e7ddaab939f",
       "translations": {
         "en": {
-          "sha": "ad9531ecdd0f9e40a92ffc9c5ba548a4edd4d18d",
-          "translated_at": "2026-07-16T15:45:26Z",
-          "translator": "haiku-4.5"
+          "sha": "04f4b6f8f4b3d984511a8b1d870b4638e150632b",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         },
         "it": {
-          "sha": "e0c5b4bb23e3379ba58c5d8a016a72cf57379b8f",
-          "translated_at": "2026-08-09T12:07:20Z",
-          "translator": "minimax-m3"
+          "sha": "605a1890b62c59dbbcab598026c21804f77a3e6e",
+          "translated_at": "2026-12-23T00:00:00Z",
+          "translator": "claude-sonnet-4-6"
         }
       }
     },

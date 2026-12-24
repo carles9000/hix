@@ -102,7 +102,6 @@ FUNCTION HIX_RoutesLoad()
 
    // ping: público (health checks de balanceadores + herramientas de carga
    // cross-origin). Manda CORS wildcard y responde a OPTIONS/preflight.
-   HIX_RouteAdd( "hix.slow",        '/hix-slow',        {| oReq | ( hb_idleSleep( 3 ), oReq:Respond( { "status" => "ok", "time" => time() } ) ) }, "GET" )
    HIX_RouteAdd( "hix.ping",        HIX_PATH_PING,     {| oReq | _HixRoutePing( oReq ) }, "GET,OPTIONS" )
    // panel admin: solo si esta habilitado en config (admin.enabled=true)
 
@@ -1186,6 +1185,7 @@ RETURN .T.
 STATIC FUNCTION _HixRunMiddleware( cMw, cScope, oReq )
 
    LOCAL oCtx, oMw, lOk
+   LOCAL aMwList, cOneMw, oBase
 
    oCtx := THixContext():New( oReq, cMw, cScope )
    HIX_SetContext( oCtx )
@@ -1214,8 +1214,24 @@ STATIC FUNCTION _HixRunMiddleware( cMw, cScope, oReq )
 
    ENDIF
 
-   oMw := UMiddleware():New( cMw, cMw )
-   lOk := oMw:Run( oCtx )
+   // Comma-separated names ("Mw1,Mw2") — run as a sequential pipeline.
+   // A single macro "{|oCtx|Mw1,Mw2(oCtx)}" treats Mw1 as a variable
+   // (no parens), causing "Variable does not exist" at runtime.
+   IF At( ",", cMw ) > 0
+
+      aMwList := hb_ATokens( cMw, "," )
+      oBase   := UBaseMiddleware():New( oCtx )
+      FOR EACH cOneMw IN aMwList
+         oBase:Add( UMiddleware():New( AllTrim( cOneMw ), AllTrim( cOneMw ) ) )
+      NEXT
+      lOk := oBase:Run()
+
+   ELSE
+
+      oMw := UMiddleware():New( cMw, cMw )
+      lOk := oMw:Run( oCtx )
+
+   ENDIF
 
    IF ! lOk .AND. ! oCtx:lHandled
 
